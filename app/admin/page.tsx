@@ -1,0 +1,1787 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { supabase } from "@/lib/supabase";
+
+interface LabClient {
+  id: string;
+  lab_name: string;
+  owner_name?: string;
+  username: string;
+  password: string;
+  phone?: string;
+  email?: string;
+  city?: string;
+  plan: "trial" | "simple" | "pro" | "inactive";
+  expiry_date: string;
+  monthly_limit: number;
+  used_entries: number;
+  extra_credits: number;
+  machine_interface_active: boolean;
+  machine_interface_expiry?: string;
+  created_at?: string;
+}
+
+interface UtrRequest {
+  id: string;
+  lab_id: string;
+  lab_name: string;
+  category: "simple" | "pro" | "credits" | "machine_interface";
+  plan_label: string;
+  amount: number;
+  utr_number: string;
+  status: "pending" | "approved" | "rejected";
+  created_at: string;
+}
+
+interface IncomeEntry {
+  id: string;
+  date: string;
+  lab_name: string;
+  item: string;
+  amount: number;
+  mode: string;
+}
+
+interface MasterConfig {
+  upi_id: string;
+  upi_qr_data_url: string;
+  simple_monthly_price: number;
+  simple_yearly_price: number;
+  pro_monthly_price: number;
+  pro_yearly_price: number;
+  credits_pack_size: number;
+  credits_pack_price: number;
+  machine_yearly_price: number;
+}
+
+interface ConfirmActionState {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void> | void;
+}
+
+const DEFAULT_CONFIG: MasterConfig = {
+  upi_id: "drndigitallab@upi",
+  upi_qr_data_url: "",
+  simple_monthly_price: 499,
+  simple_yearly_price: 4499,
+  pro_monthly_price: 799,
+  pro_yearly_price: 7499,
+  credits_pack_size: 100,
+  credits_pack_price: 299,
+  machine_yearly_price: 2499,
+};
+
+function addDays(baseDateStr: string | undefined, days: number): string {
+  const now = new Date();
+  const base =
+    baseDateStr && new Date(baseDateStr) > now ? new Date(baseDateStr) : now;
+  base.setDate(base.getDate() + days);
+  return base.toISOString().split("T")[0];
+}
+
+function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
+  if (typeof window === "undefined") return;
+  try {
+    const rawActive = localStorage.getItem("drn_active_lab");
+    const activeObj = rawActive ? JSON.parse(rawActive) : null;
+    const isSameLab =
+      activeObj &&
+      (activeObj.id === changedLab.id ||
+        (activeObj.username &&
+          changedLab.username &&
+          activeObj.username.toLowerCase() === changedLab.username.toLowerCase()) ||
+        (activeObj.lab_name &&
+          changedLab.lab_name &&
+          activeObj.lab_name.toLowerCase() === changedLab.lab_name.toLowerCase()));
+
+    if (removed) {
+      if (isSameLab) {
+        localStorage.removeItem("drn_active_lab");
+        window.dispatchEvent(new Event("drn-lab-plan-updated"));
+      }
+      return;
+    }
+
+    const machineUnlocked =
+      Boolean(changedLab.machine_interface_active) || changedLab.plan === "pro";
+
+    if (!activeObj || isSameLab) {
+      const merged = {
+        ...(activeObj || {}),
+        ...changedLab,
+        plan_tier: changedLab.plan === "pro" ? "pro" : "starter",
+        is_active: changedLab.plan !== "inactive",
+        machine_interface_active: machineUnlocked,
+        machine_interfacing: machineUnlocked,
+        machine_interfacing_enabled: machineUnlocked,
+      };
+      localStorage.setItem("drn_active_lab", JSON.stringify(merged));
+      const mappedTier = changedLab.plan === "pro" ? "pro" : "starter";
+      localStorage.setItem("drn_lab_plan_tier", mappedTier);
+      localStorage.setItem(
+        "drn_lab_monthly_limit",
+        String(changedLab.monthly_limit ?? 500)
+      );
+      localStorage.setItem(
+        "drn_lab_extra_credits",
+        String(changedLab.extra_credits ?? 0)
+      );
+      localStorage.setItem(
+        "drn_machine_interface_active",
+        machineUnlocked ? "1" : "0"
+      );
+      window.dispatchEvent(
+        new CustomEvent("drn-lab-plan-updated", { detail: merged })
+      );
+    }
+  } catch {
+    // Ignore localStorage parse issues
+  }
+}
+
+export default function MasterAdminDashboard() {
+  const router = useRouter();
+  const [labs, setLabs] = useState<LabClient[]>([]);
+  const [utrQueue, setUtrQueue] = useState<UtrRequest[]>([]);
+  const [incomeLog, setIncomeLog] = useState<IncomeEntry[]>([]);
+  const [config, setConfig] = useState<MasterConfig>(DEFAULT_CONFIG);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusMsg, setStatusMsg] = useState("");
+
+  // Client Lab Details / Edit / Delete Modal
+  const [editingLab, setEditingLab] = useState<LabClient | null>(null);
+  const [confirmDeleteInModal, setConfirmDeleteInModal] = useState(false);
+
+  // Top-right Settings Popup (`⚙️`)
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<
+    "upi_pricing" | "security" | "backup"
+  >("upi_pricing");
+  const [newPassword, setNewPassword] = useState("");
+  const [mfaQr, setMfaQr] = useState<string>("");
+  const [mfaFactorId, setMfaFactorId] = useState<string>("");
+  const [mfaVerifyCode, setMfaVerifyCode] = useState<string>("");
+
+  // New Lab Creation Form (All 6 mandatory fields: Lab name, Owner name, Mobile, Gmail, Username, Password)
+  const [newLab, setNewLab] = useState({
+    lab_name: "",
+    owner_name: "",
+    username: "",
+    password: "",
+    phone: "",
+    email: "",
+    city: "",
+    plan: "trial" as "trial" | "simple" | "pro",
+    days: 7,
+  });
+
+  // Per-Lab Duration & Credits Input
+  const [selectedDaysMap, setSelectedDaysMap] = useState<Record<string, number>>(
+    {}
+  );
+  const [creditInputMap, setCreditInputMap] = useState<Record<string, number>>(
+    {}
+  );
+
+  // Confirmation Prompt Modal
+  const [confirmModal, setConfirmModal] = useState<ConfirmActionState>({
+    open: false,
+    title: "",
+    message: "",
+    confirmLabel: "Confirm",
+    danger: false,
+    onConfirm: () => {},
+  });
+
+  useEffect(() => {
+    const loadAll = async () => {
+      const savedConfig = localStorage.getItem("drn_master_config");
+      if (savedConfig) {
+        setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(savedConfig) });
+      }
+
+      const { data: cfgRow } = await supabase
+        .from("master_settings")
+        .select("*")
+        .eq("id", 1)
+        .maybeSingle();
+      if (cfgRow) {
+        const merged = { ...DEFAULT_CONFIG, ...cfgRow };
+        setConfig(merged);
+        localStorage.setItem("drn_master_config", JSON.stringify(merged));
+      }
+
+      const { data: labRows } = await supabase
+        .from("labs")
+        .select("*")
+        .order("created_at", { ascending: false });
+      if (labRows && labRows.length > 0) {
+        setLabs(labRows);
+        localStorage.setItem("drn_saas_labs", JSON.stringify(labRows));
+      } else {
+        setLabs(JSON.parse(localStorage.getItem("drn_saas_labs") || "[]"));
+      }
+
+      const { data: utrRows } = await supabase
+        .from("payment_requests")
+        .select("*")
+        .eq("status", "pending")
+        .order("created_at", { ascending: false });
+      if (utrRows) {
+        setUtrQueue(utrRows);
+      } else {
+        setUtrQueue(
+          JSON.parse(localStorage.getItem("drn_utr_requests") || "[]").filter(
+            (u: UtrRequest) => u.status === "pending"
+          )
+        );
+      }
+
+      setIncomeLog(JSON.parse(localStorage.getItem("drn_income_log") || "[]"));
+    };
+
+    loadAll();
+  }, []);
+
+  const flash = (msg: string) => {
+    setStatusMsg(msg);
+    setTimeout(() => setStatusMsg(""), 4000);
+  };
+
+  const persistLabs = async (updatedLabs: LabClient[], changedLab?: LabClient) => {
+    setLabs(updatedLabs);
+    localStorage.setItem("drn_saas_labs", JSON.stringify(updatedLabs));
+    if (changedLab) {
+      syncActiveLabBrowserState(changedLab, false);
+      const dbPayload: Record<string, any> = {
+        ...changedLab,
+        plan_tier: changedLab.plan === "pro" ? "pro" : "starter",
+        monthly_patient_limit: changedLab.monthly_limit,
+        extra_patient_credits: changedLab.extra_credits,
+        subscription_ends_at: changedLab.expiry_date,
+      };
+      try {
+        await supabase.from("labs").upsert(dbPayload);
+      } catch {
+        await supabase.from("labs").upsert(changedLab);
+      }
+    }
+  };
+
+  const handleConfirmDeleteLab = async (labToDelete: LabClient) => {
+    const remaining = labs.filter((l) => l.id !== labToDelete.id);
+    setLabs(remaining);
+    localStorage.setItem("drn_saas_labs", JSON.stringify(remaining));
+    syncActiveLabBrowserState(labToDelete, true);
+
+    if (labToDelete.id && !String(labToDelete.id).startsWith("LAB-")) {
+      try {
+        await supabase.from("labs").delete().eq("id", labToDelete.id);
+      } catch {
+        // Ignore network/offline delete issue
+      }
+    }
+
+    setEditingLab(null);
+    setConfirmDeleteInModal(false);
+    flash(`Removed lab "${labToDelete.lab_name}" permanently.`);
+  };
+
+  const logIncome = (
+    labName: string,
+    item: string,
+    amount: number,
+    mode = "Manual / UPI"
+  ) => {
+    if (amount <= 0) return;
+    const entry: IncomeEntry = {
+      id: `INC-${Date.now()}`,
+      date: new Date().toISOString().split("T")[0],
+      lab_name: labName,
+      item,
+      amount,
+      mode,
+    };
+    const next = [entry, ...incomeLog];
+    setIncomeLog(next);
+    localStorage.setItem("drn_income_log", JSON.stringify(next));
+  };
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    localStorage.setItem("drn_master_config", JSON.stringify(config));
+    await supabase.from("master_settings").upsert({ id: 1, ...config });
+    flash("Master UPI ID, QR Code & Plan Pricing saved!");
+  };
+
+  const handleQrUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setConfig((prev) => ({
+        ...prev,
+        upi_qr_data_url: String(reader.result || ""),
+      }));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleCreateLab = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      !newLab.lab_name.trim() ||
+      !newLab.owner_name.trim() ||
+      !newLab.phone.trim() ||
+      !newLab.email.trim() ||
+      !newLab.username.trim() ||
+      !newLab.password.trim()
+    ) {
+      flash(
+        "Please fill all 6 mandatory fields: Lab Name, Owner Name, Mobile Number, Gmail ID, Username & Password."
+      );
+      return;
+    }
+
+    const created: LabClient = {
+      id: `LAB-${Date.now()}`,
+      lab_name: newLab.lab_name.trim(),
+      owner_name: newLab.owner_name.trim(),
+      username: newLab.username.trim(),
+      password: newLab.password.trim(),
+      phone: newLab.phone.trim(),
+      email: newLab.email.trim(),
+      city: newLab.city.trim(),
+      plan: newLab.plan,
+      expiry_date: addDays(undefined, Number(newLab.days) || 7),
+      monthly_limit: newLab.plan === "pro" ? 999999 : 500,
+      used_entries: 0,
+      extra_credits: 0,
+      machine_interface_active: newLab.plan === "pro",
+      created_at: new Date().toISOString(),
+    };
+
+    const next = [created, ...labs];
+    await persistLabs(next, created);
+    setNewLab({
+      lab_name: "",
+      owner_name: "",
+      username: "",
+      password: "",
+      phone: "",
+      email: "",
+      city: "",
+      plan: "trial",
+      days: 7,
+    });
+    flash(`Created lab account: ${created.lab_name}`);
+  };
+
+  const askConfirm = (
+    title: string,
+    message: string,
+    confirmLabel: string,
+    danger: boolean,
+    onConfirm: () => Promise<void> | void
+  ) => {
+    setConfirmModal({
+      open: true,
+      title,
+      message,
+      confirmLabel,
+      danger,
+      onConfirm,
+    });
+  };
+
+  const triggerActivateSimple = (lab: LabClient) => {
+    const days = selectedDaysMap[lab.id] || 365;
+    const price =
+      days >= 365 ? config.simple_yearly_price : config.simple_monthly_price;
+    askConfirm(
+      "Activate Simple Plan",
+      `Are you sure you want to ACTIVATE / EXTEND the Simple Plan (${days} days) for "${lab.lab_name}"?`,
+      "Yes, Activate Simple",
+      false,
+      async () => {
+        const updated: LabClient = {
+          ...lab,
+          plan: "simple",
+          monthly_limit: 500,
+          expiry_date: addDays(lab.expiry_date, days),
+        };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        logIncome(lab.lab_name, `Simple Plan (${days}d)`, price);
+        flash(`Simple Plan activated for ${lab.lab_name} (${days} days).`);
+      }
+    );
+  };
+
+  const triggerCancelSimple = (lab: LabClient) => {
+    askConfirm(
+      "Cancel Simple Plan",
+      `Are you sure you want to CANCEL / DEACTIVATE the Simple Plan for "${lab.lab_name}"?`,
+      "Yes, Cancel Plan",
+      true,
+      async () => {
+        const updated: LabClient = { ...lab, plan: "inactive" };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        flash(`Simple Plan cancelled for ${lab.lab_name}.`);
+      }
+    );
+  };
+
+  const triggerActivatePro = (lab: LabClient) => {
+    const days = selectedDaysMap[lab.id] || 365;
+    const price =
+      days >= 365 ? config.pro_yearly_price : config.pro_monthly_price;
+    askConfirm(
+      "Activate Pro Plan",
+      `Are you sure you want to ACTIVATE / EXTEND the Pro Lab Plan (${days} days) for "${lab.lab_name}"?`,
+      "Yes, Activate Pro",
+      false,
+      async () => {
+        const updated: LabClient = {
+          ...lab,
+          plan: "pro",
+          monthly_limit: 999999,
+          machine_interface_active: true,
+          expiry_date: addDays(lab.expiry_date, days),
+        };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        logIncome(lab.lab_name, `Pro Plan (${days}d)`, price);
+        flash(
+          `Pro Plan activated for ${lab.lab_name} (${days} days) — B2B & Machine Interfacing unlocked!`
+        );
+      }
+    );
+  };
+
+  const triggerCancelPro = (lab: LabClient) => {
+    askConfirm(
+      "Cancel Pro Plan",
+      `Are you sure you want to CANCEL / DEACTIVATE the Pro Lab Plan for "${lab.lab_name}"?`,
+      "Yes, Cancel Pro",
+      true,
+      async () => {
+        const updated: LabClient = { ...lab, plan: "inactive" };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        flash(`Pro Plan cancelled for ${lab.lab_name}.`);
+      }
+    );
+  };
+
+  const triggerAddCredits = (lab: LabClient) => {
+    const qty = Number(creditInputMap[lab.id] || config.credits_pack_size);
+    askConfirm(
+      "Activate Enrollment Credits",
+      `Are you sure you want to ADD +${qty} non-expiring enrollment credits to "${lab.lab_name}"?`,
+      `Yes, Add +${qty} Credits`,
+      false,
+      async () => {
+        const updated: LabClient = {
+          ...lab,
+          extra_credits: (lab.extra_credits || 0) + qty,
+        };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        logIncome(
+          lab.lab_name,
+          `Enrollment Credits (+${qty})`,
+          config.credits_pack_price
+        );
+        flash(`Added +${qty} extra credits to ${lab.lab_name}.`);
+      }
+    );
+  };
+
+  const triggerResetCredits = (lab: LabClient) => {
+    askConfirm(
+      "Cancel / Reset Enrollment Credits",
+      `Are you sure you want to CANCEL / RESET extra enrollment credits (currently ${lab.extra_credits || 0}) to 0 for "${lab.lab_name}"?`,
+      "Yes, Reset Credits to 0",
+      true,
+      async () => {
+        const updated: LabClient = { ...lab, extra_credits: 0 };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        flash(`Reset extra credits to 0 for ${lab.lab_name}.`);
+      }
+    );
+  };
+
+  const triggerActivateMachine = (lab: LabClient) => {
+    askConfirm(
+      "Activate Machine Interfacing (1 Year)",
+      `Are you sure you want to ACTIVATE Machine Interfacing (1 Year — up to 3 analyzers) for "${lab.lab_name}"?`,
+      "Yes, Activate Interfacing",
+      false,
+      async () => {
+        const updated: LabClient = {
+          ...lab,
+          machine_interface_active: true,
+          machine_interface_expiry: addDays(lab.machine_interface_expiry, 365),
+        };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        logIncome(
+          lab.lab_name,
+          "Machine Interfacing (1 Year)",
+          config.machine_yearly_price
+        );
+        flash(`Machine Interfacing unlocked for ${lab.lab_name}!`);
+      }
+    );
+  };
+
+  const triggerCancelMachine = (lab: LabClient) => {
+    askConfirm(
+      "Cancel / Lock Machine Interfacing",
+      `Are you sure you want to CANCEL & LOCK Machine Interfacing for "${lab.lab_name}"?`,
+      "Yes, Cancel & Lock",
+      true,
+      async () => {
+        const updated: LabClient = { ...lab, machine_interface_active: false };
+        await persistLabs(
+          labs.map((l) => (l.id === lab.id ? updated : l)),
+          updated
+        );
+        flash(`Machine Interfacing locked for ${lab.lab_name}.`);
+      }
+    );
+  };
+
+  const handleApproveUtr = (req: UtrRequest) => {
+    const targetLab = labs.find((l) => l.id === req.lab_id);
+    if (!targetLab) return;
+
+    askConfirm(
+      "Verify UTR & Run",
+      `Verify UTR "${req.utr_number}" (₹${req.amount}) and activate "${req.plan_label}" for "${req.lab_name}"?`,
+      "Verify & Run Now",
+      false,
+      async () => {
+        const updated = { ...targetLab };
+        if (req.category === "simple") {
+          updated.plan = "simple";
+          updated.monthly_limit = 500;
+          updated.expiry_date = addDays(targetLab.expiry_date, 365);
+        } else if (req.category === "pro") {
+          updated.plan = "pro";
+          updated.monthly_limit = 999999;
+          updated.machine_interface_active = true;
+          updated.expiry_date = addDays(targetLab.expiry_date, 365);
+        } else if (req.category === "credits") {
+          updated.extra_credits =
+            (targetLab.extra_credits || 0) + config.credits_pack_size;
+        } else if (req.category === "machine_interface") {
+          updated.machine_interface_active = true;
+          updated.machine_interface_expiry = addDays(
+            targetLab.machine_interface_expiry,
+            365
+          );
+        }
+
+        await persistLabs(
+          labs.map((l) => (l.id === targetLab.id ? updated : l)),
+          updated
+        );
+        logIncome(
+          req.lab_name,
+          req.plan_label,
+          req.amount,
+          `UTR: ${req.utr_number}`
+        );
+
+        const remaining = utrQueue.filter((u) => u.id !== req.id);
+        setUtrQueue(remaining);
+        localStorage.setItem("drn_utr_requests", JSON.stringify(remaining));
+        await supabase
+          .from("payment_requests")
+          .update({ status: "approved" })
+          .eq("id", req.id);
+
+        flash(`Verified UTR ${req.utr_number} & activated for ${req.lab_name}!`);
+      }
+    );
+  };
+
+  const handleRejectUtr = (req: UtrRequest) => {
+    askConfirm(
+      "Reject UTR Request",
+      `Reject UTR "${req.utr_number}" (₹${req.amount}) from "${req.lab_name}"?`,
+      "Yes, Reject UTR",
+      true,
+      async () => {
+        const remaining = utrQueue.filter((u) => u.id !== req.id);
+        setUtrQueue(remaining);
+
+        const allLocal = JSON.parse(
+          localStorage.getItem("drn_utr_requests") || "[]"
+        ).map((u: UtrRequest) =>
+          u.id === req.id ? { ...u, status: "rejected" } : u
+        );
+        localStorage.setItem("drn_utr_requests", JSON.stringify(allLocal));
+
+        await supabase
+          .from("payment_requests")
+          .update({ status: "rejected" })
+          .eq("id", req.id);
+
+        flash(`Rejected UTR ${req.utr_number} for ${req.lab_name}.`);
+      }
+    );
+  };
+
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 8) {
+      flash("Password must be at least 8 characters.");
+      return;
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      flash(error.message);
+    } else {
+      setNewPassword("");
+      flash("Master Admin password updated successfully.");
+    }
+  };
+
+  const handleStart2FASetup = async () => {
+    const { data, error } = await supabase.auth.mfa.enroll({
+      factorType: "totp",
+      friendlyName: "DRN Master Authenticator",
+    });
+    if (error) {
+      flash(error.message);
+      return;
+    }
+    setMfaFactorId(data.id);
+    setMfaQr(data.totp.qr_code);
+  };
+
+  const handleConfirm2FASetup = async () => {
+    if (!mfaFactorId || mfaVerifyCode.length !== 6) return;
+    const { data: ch, error: chErr } = await supabase.auth.mfa.challenge({
+      factorId: mfaFactorId,
+    });
+    if (chErr) return flash(chErr.message);
+
+    const { error: verErr } = await supabase.auth.mfa.verify({
+      factorId: mfaFactorId,
+      challengeId: ch.id,
+      code: mfaVerifyCode,
+    });
+    if (verErr) return flash(verErr.message);
+
+    setMfaQr("");
+    setMfaVerifyCode("");
+    flash("2FA Authenticator is now active on your Master Admin account!");
+  };
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
+    document.cookie = "drn_role=; path=/; max-age=0";
+    router.push("/master-login");
+  };
+
+  const totalRevenue = incomeLog.reduce(
+    (sum, i) => sum + (Number(i.amount) || 0),
+    0
+  );
+  const filteredLabs = labs.filter(
+    (l) =>
+      l.lab_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      l.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (l.city || "").toLowerCase().includes(searchQuery.toLowerCase())
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 pb-12">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-4 sm:px-8 py-4 flex items-center justify-between">
+        <div>
+          <h1 className="text-lg sm:text-xl font-black tracking-wide text-sky-400 uppercase">
+            DRN DIGITAL LAB — MASTER ADMIN
+          </h1>
+          <p className="text-xs text-slate-400">
+            SaaS Subscriptions, UPI/QR Billing &amp; Machine Interfacing Control
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-bold text-white hover:border-sky-500 hover:bg-slate-700 transition"
+          title="Master Settings"
+        >
+          <span className="text-base">⚙️</span>
+          <span>SETTINGS</span>
+        </button>
+      </header>
+
+      {statusMsg && (
+        <div className="mx-auto max-w-7xl px-4 sm:px-8 mt-4">
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/70 px-4 py-3 text-xs font-semibold text-emerald-300">
+            {statusMsg}
+          </div>
+        </div>
+      )}
+
+      <main className="mx-auto max-w-7xl px-4 sm:px-8 mt-6 space-y-6">
+        {/* Top Summary Stats */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+            <p className="text-xs text-slate-400 uppercase">Total Labs</p>
+            <p className="mt-1 text-2xl font-black text-white">{labs.length}</p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+            <p className="text-xs text-slate-400 uppercase">Pro Labs</p>
+            <p className="mt-1 text-2xl font-black text-sky-400">
+              {labs.filter((l) => l.plan === "pro").length}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+            <p className="text-xs text-slate-400 uppercase">Machine Active</p>
+            <p className="mt-1 text-2xl font-black text-emerald-400">
+              {labs.filter((l) => l.machine_interface_active).length}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+            <p className="text-xs text-slate-400 uppercase">Total Income</p>
+            <p className="mt-1 text-2xl font-black text-amber-400">
+              ₹{totalRevenue.toLocaleString("en-IN")}
+            </p>
+          </div>
+        </div>
+
+        {/* Incoming UTR Queue */}
+        {utrQueue.length > 0 && (
+          <section className="rounded-2xl border border-amber-500/40 bg-amber-950/20 p-5">
+            <h2 className="text-sm font-black uppercase tracking-wider text-amber-300 mb-3">
+              Pending UTR Payment Verifications ({utrQueue.length})
+            </h2>
+            <div className="space-y-2.5">
+              {utrQueue.map((req) => (
+                <div
+                  key={req.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900 px-4 py-3"
+                >
+                  <div>
+                    <p className="text-sm font-bold text-white">
+                      {req.lab_name}{" "}
+                      <span className="ml-2 rounded bg-sky-500/20 px-2 py-0.5 text-xs text-sky-300">
+                        {req.plan_label}
+                      </span>
+                    </p>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Amount:{" "}
+                      <strong className="text-emerald-400">₹{req.amount}</strong> •
+                      UTR:{" "}
+                      <strong className="text-amber-300">{req.utr_number}</strong>
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleApproveUtr(req)}
+                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold uppercase text-white hover:bg-emerald-500"
+                    >
+                      Verify &amp; Run
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRejectUtr(req)}
+                      className="rounded-xl border border-red-500/40 bg-red-950/40 px-3.5 py-2 text-xs font-bold uppercase text-red-300 hover:bg-red-900/50"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Create New Client Lab (All 6 Mandatory Fields) */}
+        <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <h2 className="text-sm font-black uppercase tracking-wider text-sky-400 mb-4">
+            + Add New Client Laboratory (All 6 Fields Mandatory)
+          </h2>
+          <form
+            onSubmit={handleCreateLab}
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
+          >
+            <input
+              type="text"
+              required
+              placeholder="Lab Name *"
+              value={newLab.lab_name}
+              onChange={(e) =>
+                setNewLab({ ...newLab, lab_name: e.target.value })
+              }
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Owner Name *"
+              value={newLab.owner_name}
+              onChange={(e) =>
+                setNewLab({ ...newLab, owner_name: e.target.value })
+              }
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Mobile Number * (for OTP)"
+              value={newLab.phone}
+              onChange={(e) =>
+                setNewLab({ ...newLab, phone: e.target.value })
+              }
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <input
+              type="email"
+              required
+              placeholder="Gmail ID * (for OTP)"
+              value={newLab.email}
+              onChange={(e) =>
+                setNewLab({ ...newLab, email: e.target.value })
+              }
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Create Username *"
+              value={newLab.username}
+              onChange={(e) =>
+                setNewLab({ ...newLab, username: e.target.value })
+              }
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Create Password *"
+              value={newLab.password}
+              onChange={(e) =>
+                setNewLab({ ...newLab, password: e.target.value })
+              }
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              placeholder="City / Place (Optional)"
+              value={newLab.city}
+              onChange={(e) => setNewLab({ ...newLab, city: e.target.value })}
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+            />
+            <div className="flex gap-2">
+              <select
+                value={newLab.plan}
+                onChange={(e) =>
+                  setNewLab({
+                    ...newLab,
+                    plan: e.target.value as "trial" | "simple" | "pro",
+                    days: e.target.value === "trial" ? 7 : 365,
+                  })
+                }
+                className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+              >
+                <option value="trial">7-Day Free Trial</option>
+                <option value="simple">Simple Plan</option>
+                <option value="pro">Pro Lab Plan</option>
+              </select>
+              <button
+                type="submit"
+                className="rounded-xl bg-sky-600 px-4 py-2.5 text-xs font-bold uppercase text-white hover:bg-sky-500 whitespace-nowrap"
+              >
+                Create
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Client Labs List with Edit Button & Direct Activate / Cancel Buttons */}
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-sm font-black uppercase tracking-wider text-white">
+              Client Laboratories ({filteredLabs.length})
+            </h2>
+            <input
+              type="text"
+              placeholder="Search lab name, username, city..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full sm:w-72 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs text-white"
+            />
+          </div>
+
+          {filteredLabs.length === 0 ? (
+            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center text-xs text-slate-400">
+              No laboratories found. Add your first client lab above.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {filteredLabs.map((lab) => {
+                const daysChosen = selectedDaysMap[lab.id] || 365;
+                const creditQty =
+                  creditInputMap[lab.id] ?? config.credits_pack_size;
+
+                return (
+                  <div
+                    key={lab.id}
+                    className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-black text-white">
+                            {lab.lab_name}
+                          </h3>
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                              lab.plan === "pro"
+                                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                                : lab.plan === "simple"
+                                ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/40"
+                                : lab.plan === "trial"
+                                ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                                : "bg-red-500/20 text-red-300 border border-red-500/40"
+                            }`}
+                          >
+                            {String(lab.plan || "starter").toUpperCase()}
+                          </span>
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                              lab.machine_interface_active
+                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                                : "bg-slate-800 text-slate-400"
+                            }`}
+                          >
+                            {lab.machine_interface_active
+                              ? "MACHINE INTERFACE: ACTIVE"
+                              : "MACHINE INTERFACE: LOCKED"}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-400">
+                          User:{" "}
+                          <strong className="text-slate-200">
+                            {lab.username}
+                          </strong>{" "}
+                          • Pass:{" "}
+                          <strong className="text-slate-200">
+                            {lab.password}
+                          </strong>
+                          {lab.phone ? ` • Mobile: ${lab.phone}` : ""}
+                          {lab.email ? ` • Gmail: ${lab.email}` : ""}
+                          {lab.city ? ` • ${lab.city}` : ""} • Valid Till:{" "}
+                          <strong className="text-sky-300">
+                            {lab.expiry_date}
+                          </strong>{" "}
+                          • Extra Credits:{" "}
+                          <strong className="text-amber-300">
+                            {lab.extra_credits || 0}
+                          </strong>
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingLab({ ...lab });
+                            setConfirmDeleteInModal(false);
+                          }}
+                          className="rounded-lg border border-sky-500/50 bg-sky-950/60 px-3 py-1.5 text-xs font-bold text-sky-200 hover:bg-sky-900"
+                        >
+                          ✎ Edit
+                        </button>
+
+                        <span className="text-[11px] text-slate-400">
+                          Duration:
+                        </span>
+                        <select
+                          value={daysChosen}
+                          onChange={(e) =>
+                            setSelectedDaysMap({
+                              ...selectedDaysMap,
+                              [lab.id]: Number(e.target.value),
+                            })
+                          }
+                          className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value={30}>1 Month (30d)</option>
+                          <option value={90}>3 Months (90d)</option>
+                          <option value={180}>6 Months (180d)</option>
+                          <option value={365}>1 Year (365d)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* 4 Control Cards */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-bold text-indigo-300 uppercase">
+                            1. Simple Plan
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            ₹{config.simple_monthly_price}/mo • ₹
+                            {config.simple_yearly_price}/yr
+                          </p>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => triggerActivateSimple(lab)}
+                            className="flex-1 rounded-lg bg-indigo-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-indigo-500"
+                          >
+                            Activate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => triggerCancelSimple(lab)}
+                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-bold text-sky-300 uppercase">
+                            2. Pro Lab Plan
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            ₹{config.pro_monthly_price}/mo • ₹
+                            {config.pro_yearly_price}/yr
+                          </p>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => triggerActivatePro(lab)}
+                            className="flex-1 rounded-lg bg-sky-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-sky-500"
+                          >
+                            Activate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => triggerCancelPro(lab)}
+                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-amber-300 uppercase">
+                              3. Enrollment Credits
+                            </p>
+                            <p className="text-[11px] text-slate-400">
+                              Bal: {lab.extra_credits || 0} entries
+                            </p>
+                          </div>
+                          <input
+                            type="number"
+                            min={10}
+                            step={10}
+                            value={creditQty}
+                            onChange={(e) =>
+                              setCreditInputMap({
+                                ...creditInputMap,
+                                [lab.id]: Number(e.target.value),
+                              })
+                            }
+                            className="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white text-right"
+                          />
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => triggerAddCredits(lab)}
+                            className="flex-1 rounded-lg bg-amber-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-amber-500"
+                          >
+                            Activate +{creditQty}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => triggerResetCredits(lab)}
+                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-bold text-emerald-300 uppercase">
+                            4. Machine Interface
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            ₹{config.machine_yearly_price}/yr (Up to 3 Analyzers)
+                          </p>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => triggerActivateMachine(lab)}
+                            className="flex-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-emerald-500"
+                          >
+                            Activate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => triggerCancelMachine(lab)}
+                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Recent Revenue / Activation Log */}
+        <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-black uppercase tracking-wider text-amber-400">
+              Recent Activations &amp; Income Log ({incomeLog.length})
+            </h2>
+            {incomeLog.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIncomeLog([]);
+                  localStorage.removeItem("drn_income_log");
+                  flash("Cleared local income log.");
+                }}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-[11px] font-bold text-slate-300 hover:bg-slate-700"
+              >
+                Clear Log
+              </button>
+            )}
+          </div>
+
+          {incomeLog.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              No plan or add-on activations recorded yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-800 text-xs">
+              {incomeLog.slice(0, 15).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div>
+                    <strong className="text-white">{entry.lab_name}</strong>{" "}
+                    <span className="text-slate-400">• {entry.item}</span>{" "}
+                    <span className="text-[11px] text-sky-400">
+                      ({entry.mode})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-slate-400">{entry.date}</span>
+                    <strong className="text-emerald-400">
+                      ₹{Number(entry.amount || 0).toLocaleString("en-IN")}
+                    </strong>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </main>
+
+      {/* Edit / View Client Lab Details & Remove Lab Modal */}
+      {editingLab && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-black uppercase text-sky-400">
+                  Client Lab Details &amp; Edit
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Active Pack:{" "}
+                  <strong className="text-emerald-300 uppercase">
+                    {editingLab.plan}
+                  </strong>{" "}
+                  • Valid Till:{" "}
+                  <strong className="text-sky-300">
+                    {editingLab.expiry_date}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingLab(null);
+                  setConfirmDeleteInModal(false);
+                }}
+                className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-bold text-slate-300 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingLab.lab_name.trim() || !editingLab.username.trim()) {
+                  return;
+                }
+                const updated: LabClient = {
+                  ...editingLab,
+                  lab_name: editingLab.lab_name.trim(),
+                  owner_name: (editingLab.owner_name || "").trim(),
+                  phone: (editingLab.phone || "").trim(),
+                  email: (editingLab.email || "").trim(),
+                  username: editingLab.username.trim(),
+                  password: editingLab.password.trim(),
+                };
+                await persistLabs(
+                  labs.map((l) => (l.id === updated.id ? updated : l)),
+                  updated
+                );
+                setEditingLab(null);
+                setConfirmDeleteInModal(false);
+                flash(`Updated details for ${updated.lab_name}.`);
+              }}
+              className="space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    Lab Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editingLab.lab_name}
+                    onChange={(e) =>
+                      setEditingLab({ ...editingLab, lab_name: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    Owner Name
+                  </label>
+                  <input
+                    type="text"
+                    value={editingLab.owner_name || ""}
+                    onChange={(e) =>
+                      setEditingLab({
+                        ...editingLab,
+                        owner_name: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    Mobile Number (OTP)
+                  </label>
+                  <input
+                    type="text"
+                    value={editingLab.phone || ""}
+                    onChange={(e) =>
+                      setEditingLab({ ...editingLab, phone: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    Gmail ID (OTP)
+                  </label>
+                  <input
+                    type="email"
+                    value={editingLab.email || ""}
+                    onChange={(e) =>
+                      setEditingLab({ ...editingLab, email: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    Username *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editingLab.username}
+                    onChange={(e) =>
+                      setEditingLab({ ...editingLab, username: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    Password *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editingLab.password}
+                    onChange={(e) =>
+                      setEditingLab({ ...editingLab, password: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800">
+                {!confirmDeleteInModal ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteInModal(true)}
+                    className="rounded-xl border border-red-500/50 bg-red-950/50 px-4 py-2 text-xs font-bold uppercase text-red-300 hover:bg-red-900/60"
+                  >
+                    🗑 Remove Lab
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmDeleteLab(editingLab)}
+                    className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold uppercase text-white hover:bg-red-500"
+                  >
+                    Confirm &amp; Delete Lab
+                  </button>
+                )}
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingLab(null);
+                      setConfirmDeleteInModal(false);
+                    }}
+                    className="rounded-xl bg-slate-800 px-4 py-2 text-xs font-bold text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold uppercase text-white hover:bg-sky-500"
+                  >
+                    Save Changes
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Prompt Modal */}
+      {confirmModal.open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+            <h3 className="text-base font-black uppercase text-white">
+              {confirmModal.title}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-slate-300">
+              {confirmModal.message}
+            </p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() =>
+                  setConfirmModal((prev) => ({ ...prev, open: false }))
+                }
+                className="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-bold text-slate-300 hover:bg-slate-700"
+              >
+                No, Go Back
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = confirmModal.onConfirm;
+                  setConfirmModal((prev) => ({ ...prev, open: false }));
+                  await fn();
+                }}
+                className={`rounded-xl px-4 py-2 text-xs font-bold uppercase text-white ${
+                  confirmModal.danger
+                    ? "bg-red-600 hover:bg-red-500"
+                    : "bg-sky-600 hover:bg-sky-500"
+                }`}
+              >
+                {confirmModal.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top-Right ⚙️ Settings Modal */}
+      {settingsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="text-base font-black uppercase text-sky-400">
+                ⚙️ Master Admin Settings
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-bold text-slate-300 hover:text-white"
+              >
+                ✕ CLOSE
+              </button>
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+              <button
+                type="button"
+                onClick={() => setSettingsTab("upi_pricing")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                  settingsTab === "upi_pricing"
+                    ? "bg-sky-600 text-white"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                UPI ID, QR &amp; Plan Pricing
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab("security")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                  settingsTab === "security"
+                    ? "bg-sky-600 text-white"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                Password &amp; 2FA Security
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab("backup")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                  settingsTab === "backup"
+                    ? "bg-sky-600 text-white"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                Backup &amp; Logout
+              </button>
+            </div>
+
+            {settingsTab === "upi_pricing" && (
+              <form onSubmit={handleSaveConfig} className="mt-4 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 mb-1">
+                      Master UPI ID (Shown to Clients)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.upi_id}
+                      onChange={(e) =>
+                        setConfig({ ...config, upi_id: e.target.value })
+                      }
+                      placeholder="yourname@okaxis"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 mb-1">
+                      Upload Payment QR Code Image
+                    </label>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleQrUpload}
+                      className="w-full text-xs text-slate-300"
+                    />
+                  </div>
+                </div>
+
+                {config.upi_qr_data_url && (
+                  <div className="flex items-center gap-4 rounded-xl border border-slate-800 bg-slate-950 p-3">
+                    <img
+                      src={config.upi_qr_data_url}
+                      alt="Master UPI QR"
+                      className="h-24 w-24 rounded-lg object-contain bg-white p-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig({ ...config, upi_qr_data_url: "" })
+                      }
+                      className="rounded-lg bg-red-950 border border-red-500/40 px-3 py-1.5 text-xs text-red-300"
+                    >
+                      Remove QR Image
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Simple Monthly (₹)
+                    </label>
+                    <input
+                      type="number"
+                      value={config.simple_monthly_price}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          simple_monthly_price: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Simple Yearly (₹)
+                    </label>
+                    <input
+                      type="number"
+                      value={config.simple_yearly_price}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          simple_yearly_price: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Pro Monthly (₹)
+                    </label>
+                    <input
+                      type="number"
+                      value={config.pro_monthly_price}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          pro_monthly_price: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Pro Yearly (₹)
+                    </label>
+                    <input
+                      type="number"
+                      value={config.pro_yearly_price}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          pro_yearly_price: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Credits Pack Price (₹)
+                    </label>
+                    <input
+                      type="number"
+                      value={config.credits_pack_price}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          credits_pack_price: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-emerald-400 mb-1 font-bold">
+                      Machine Interface Yearly (₹)
+                    </label>
+                    <input
+                      type="number"
+                      value={config.machine_yearly_price}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          machine_yearly_price: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-emerald-500/40 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-sky-600 py-2.5 text-xs font-bold uppercase text-white hover:bg-sky-500"
+                >
+                  Save UPI &amp; Pricing Settings
+                </button>
+              </form>
+            )}
+
+            {settingsTab === "security" && (
+              <div className="mt-4 space-y-5">
+                <form onSubmit={handlePasswordChange} className="space-y-2">
+                  <label className="block text-xs font-bold text-slate-300">
+                    Change Master Admin Password
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      placeholder="New password (min 8 chars)"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold text-white"
+                    >
+                      Update
+                    </button>
+                  </div>
+                </form>
+
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-3">
+                  <p className="text-xs font-bold text-emerald-400">
+                    Two-Factor Authentication (Authenticator App)
+                  </p>
+                  {!mfaQr ? (
+                    <button
+                      type="button"
+                      onClick={handleStart2FASetup}
+                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white"
+                    >
+                      Setup / Enable 2FA QR
+                    </button>
+                  ) : (
+                    <div className="space-y-3">
+                      <img
+                        src={mfaQr}
+                        alt="2FA QR"
+                        className="h-36 w-36 rounded-lg bg-white p-2"
+                      />
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          maxLength={6}
+                          placeholder="Enter 6-digit code"
+                          value={mfaVerifyCode}
+                          onChange={(e) =>
+                            setMfaVerifyCode(e.target.value.replace(/\D/g, ""))
+                          }
+                          className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleConfirm2FASetup}
+                          className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white"
+                        >
+                          Verify 2FA
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {settingsTab === "backup" && (
+              <div className="mt-4 space-y-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob(
+                      [
+                        JSON.stringify(
+                          {
+                            labs,
+                            incomeLog,
+                            config,
+                            exportedAt: new Date().toISOString(),
+                          },
+                          null,
+                          2
+                        ),
+                      ],
+                      { type: "application/json" }
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `DRN-Master-Backup-${
+                      new Date().toISOString().split("T")[0]
+                    }.json`;
+                    a.click();
+                  }}
+                  className="w-full rounded-xl border border-sky-500/40 bg-sky-950/40 py-2.5 text-xs font-bold uppercase text-sky-300"
+                >
+                  Download Full Master Backup (JSON)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="w-full rounded-xl bg-red-600 py-2.5 text-xs font-bold uppercase text-white hover:bg-red-500"
+                >
+                  Logout from Master Admin
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

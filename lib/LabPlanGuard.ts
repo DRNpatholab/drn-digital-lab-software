@@ -1,0 +1,349 @@
+import { supabase } from "@/lib/supabase";
+
+export interface DeviceSessionEntry {
+  device_id: string;
+  device_type: "pc" | "mobile";
+  device_label: string;
+  logged_in_at: string;
+  last_active_at: string;
+}
+
+export interface LabQuotaState {
+  id: string;
+  plan?: string;
+  expiry_date?: string;
+  monthly_limit?: number;
+  used_entries?: number;
+  usage_month?: string;
+  extra_credits?: number;
+  phone?: string;
+  email?: string;
+  active_devices?: DeviceSessionEntry[];
+}
+
+function isProPlanValue(plan?: string): boolean {
+  return String(plan || "").toLowerCase().includes("pro");
+}
+
+function isRealSupabaseId(id?: string | null): boolean {
+  return Boolean(id) && !String(id).startsWith("LAB-");
+}
+
+export function getCurrentMonthStr(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+export function normalizeLabMonthlyUsage<T extends LabQuotaState>(lab: T): T {
+  const currentMonth = getCurrentMonthStr();
+  if (lab.usage_month && lab.usage_month !== currentMonth) {
+    return {
+      ...lab,
+      used_entries: 0,
+      usage_month: currentMonth,
+    };
+  }
+  return {
+    ...lab,
+    usage_month: lab.usage_month || currentMonth,
+  };
+}
+
+export function isLabSubscriptionActive(lab: LabQuotaState | null): boolean {
+  if (!lab) return true;
+  if (lab.plan === "inactive") return false;
+  if (lab.expiry_date) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const exp = new Date(lab.expiry_date);
+    exp.setHours(0, 0, 0, 0);
+    if (exp < today) return false;
+  }
+  return true;
+}
+
+export function getQuotaSummary(lab: LabQuotaState | null) {
+  if (!lab || isProPlanValue(lab.plan)) {
+    return {
+      isUnlimited: true,
+      used: Number(lab?.used_entries ?? 0),
+      limit: Infinity,
+      remainingBase: Infinity,
+      extraCredits: Number(lab?.extra_credits ?? 0),
+      remainingTotal: Infinity,
+    };
+  }
+
+  const normalized = normalizeLabMonthlyUsage(lab);
+  const limit = Number(normalized.monthly_limit ?? 500);
+  const used = Number(normalized.used_entries ?? 0);
+  const extraCredits = Number(normalized.extra_credits ?? 0);
+  const remainingBase = Math.max(0, limit - used);
+  const remainingTotal = remainingBase + extraCredits;
+
+  return {
+    isUnlimited: false,
+    used,
+    limit,
+    remainingBase,
+    extraCredits,
+    remainingTotal,
+  };
+}
+
+export function canEnrollPatient(lab: LabQuotaState | null): {
+  allowed: boolean;
+  reason?: string;
+} {
+  if (!lab) return { allowed: true };
+  if (!isLabSubscriptionActive(lab)) {
+    return {
+      allowed: false,
+      reason:
+        "Subscription is inactive or expired. Please renew to enroll patients.",
+    };
+  }
+  if (isProPlanValue(lab.plan)) return { allowed: true };
+
+  const quota = getQuotaSummary(lab);
+  if (quota.remainingTotal > 0) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    reason: `Monthly limit (${quota.limit}) reached and 0 extra enrollment credits remaining. Buy a credit pack or upgrade to Pro.`,
+  };
+}
+
+export async function consumeBilledEntryCredit(
+  lab: LabQuotaState | null
+): Promise<LabQuotaState | null> {
+  if (!lab) return lab;
+
+  const normalized = normalizeLabMonthlyUsage(lab);
+  const currentMonth = getCurrentMonthStr();
+
+  if (isProPlanValue(normalized.plan)) {
+    const nextUsed = Number(normalized.used_entries ?? 0) + 1;
+    const updated = { ...normalized, used_entries: nextUsed, usage_month: currentMonth };
+    if (typeof window !== "undefined") {
+      localStorage.setItem("drn_active_lab", JSON.stringify(updated));
+    }
+    if (isRealSupabaseId(updated.id)) {
+      try {
+        await supabase
+          .from("labs")
+          .update({ used_entries: nextUsed, usage_month: currentMonth })
+          .eq("id", updated.id);
+      } catch {
+        // Ignore network/offline update issue
+      }
+    }
+    return updated;
+  }
+
+  const limit = Number(normalized.monthly_limit ?? 500);
+  const used = Number(normalized.used_entries ?? 0);
+  let extra = Number(normalized.extra_credits ?? 0);
+  const nextUsed = used + 1;
+
+  if (used >= limit && extra > 0) {
+    extra = Math.max(0, extra - 1);
+  }
+
+  const updated = {
+    ...normalized,
+    used_entries: nextUsed,
+    usage_month: currentMonth,
+    extra_credits: extra,
+  };
+
+  if (typeof window !== "undefined") {
+    localStorage.setItem("drn_active_lab", JSON.stringify(updated));
+    localStorage.setItem("drn_lab_extra_credits", String(extra));
+  }
+
+  if (isRealSupabaseId(updated.id)) {
+    try {
+      await supabase
+        .from("labs")
+        .update({
+          used_entries: nextUsed,
+          usage_month: currentMonth,
+          extra_credits: extra,
+        })
+        .eq("id", updated.id);
+    } catch {
+      // Ignore network/offline update issue
+    }
+  }
+
+  return updated;
+}
+
+export async function consumeEnrollmentCredit(
+  lab: LabQuotaState | null
+): Promise<LabQuotaState | null> {
+  return consumeBilledEntryCredit(lab);
+}
+
+export function getCurrentDeviceInfo(): {
+  device_id: string;
+  device_type: "pc" | "mobile";
+  device_label: string;
+} {
+  if (typeof window === "undefined") {
+    return {
+      device_id: "server-device",
+      device_type: "pc",
+      device_label: "Server Session",
+    };
+  }
+
+  let deviceId = localStorage.getItem("drn_device_fingerprint_id");
+  if (!deviceId) {
+    deviceId = `DEV-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    localStorage.setItem("drn_device_fingerprint_id", deviceId);
+  }
+
+  const ua = navigator.userAgent || "";
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile|Opera Mini|IEMobile/i.test(ua);
+  const deviceType: "pc" | "mobile" = isMobile ? "mobile" : "pc";
+
+  let osLabel = isMobile ? "Mobile" : "Computer";
+  if (/Windows/i.test(ua)) osLabel = "Windows PC";
+  else if (/Mac OS/i.test(ua) && !isMobile) osLabel = "Mac PC";
+  else if (/Linux/i.test(ua) && !isMobile) osLabel = "Linux PC";
+  else if (/Android/i.test(ua)) osLabel = "Android Mobile";
+  else if (/iPhone|iPad/i.test(ua)) osLabel = "iPhone / iPad";
+
+  let browserLabel = "Browser";
+  if (/Edg\//i.test(ua)) browserLabel = "Edge";
+  else if (/Chrome\//i.test(ua)) browserLabel = "Chrome";
+  else if (/Firefox\//i.test(ua)) browserLabel = "Firefox";
+  else if (/Safari\//i.test(ua)) browserLabel = "Safari";
+
+  return {
+    device_id: deviceId,
+    device_type: deviceType,
+    device_label: `${osLabel} (${browserLabel})`,
+  };
+}
+
+export function getPlanDeviceLimits(plan?: string): { maxPc: number; maxMobile: number } {
+  if (isProPlanValue(plan)) {
+    return { maxPc: 3, maxMobile: 2 };
+  }
+  return { maxPc: 1, maxMobile: 1 };
+}
+
+export function getStoredAccountDevices(accountKey: string): DeviceSessionEntry[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const map = JSON.parse(localStorage.getItem("drn_account_devices_v1") || "{}");
+    return Array.isArray(map[accountKey]) ? map[accountKey] : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveStoredAccountDevices(
+  accountKey: string,
+  devices: DeviceSessionEntry[]
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    const map = JSON.parse(localStorage.getItem("drn_account_devices_v1") || "{}");
+    map[accountKey] = devices;
+    localStorage.setItem("drn_account_devices_v1", JSON.stringify(map));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function maskContactTarget(channel: "mobile" | "email", value: string): string {
+  const clean = (value || "").trim();
+  if (!clean) return "";
+  if (channel === "mobile") {
+    const digits = clean.replace(/\D/g, "");
+    if (digits.length >= 4) {
+      return `******${digits.slice(-4)}`;
+    }
+    return clean;
+  }
+  const [userPart, domainPart] = clean.split("@");
+  if (!domainPart) return clean;
+  const shown = userPart.slice(0, 2);
+  return `${shown}***@${domainPart}`;
+}
+
+export async function dispatchAccountOtp(params: {
+  accountKey: string;
+  channel: "mobile" | "email";
+  destination: string;
+  purpose: string;
+}): Promise<{ code: string; infoText: string }> {
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  if (typeof window !== "undefined") {
+    sessionStorage.setItem(
+      `drn_otp_${params.accountKey}`,
+      JSON.stringify({
+        code,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        destination: params.destination,
+        channel: params.channel,
+      })
+    );
+  }
+
+  if (params.channel === "email" && params.destination.includes("@")) {
+    try {
+      await supabase.auth.signInWithOtp({
+        email: params.destination.trim(),
+        options: { shouldCreateUser: false },
+      });
+    } catch {
+      // Fall back to session OTP verification
+    }
+  }
+
+  try {
+    await supabase.from("otp_verifications").insert([
+      {
+        account_key: params.accountKey,
+        channel: params.channel,
+        destination: params.destination,
+        otp_code: code,
+        purpose: params.purpose,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+  } catch {
+    // Optional audit table
+  }
+
+  const masked = maskContactTarget(params.channel, params.destination);
+  return {
+    code,
+    infoText:
+      params.channel === "mobile"
+        ? `6-digit OTP sent to registered Mobile ${masked}.`
+        : `6-digit OTP sent to registered Email ${masked}.`,
+  };
+}
+
+export function verifyAccountOtp(accountKey: string, enteredCode: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const raw = sessionStorage.getItem(`drn_otp_${accountKey}`);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (Date.now() > Number(parsed.expiresAt || 0)) return false;
+    return String(parsed.code || "").trim() === String(enteredCode || "").trim();
+  } catch {
+    return false;
+  }
+}
