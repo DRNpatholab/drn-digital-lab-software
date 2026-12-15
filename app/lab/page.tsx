@@ -213,8 +213,12 @@ function resolveLabPlanAndInterfacing(rawObj: any): {
   if (!rawObj || typeof rawObj !== 'object') {
     return { resolvedTier: 'starter', isActive: false, machineInterfacingEnabled: false };
   }
-  const planStr = String(rawObj.plan || rawObj.plan_tier || rawObj.active_pack || '').toLowerCase();
-  const statusStr = String(rawObj.status || rawObj.subscription_status || '').toLowerCase();
+  const planStr = String(
+    rawObj.plan || rawObj.plan_tier || rawObj.active_pack || ''
+  ).toLowerCase();
+  const statusStr = String(
+    rawObj.status || rawObj.subscription_status || ''
+  ).toLowerCase();
   const isActivated =
     rawObj.is_active === true ||
     rawObj.active === true ||
@@ -227,6 +231,7 @@ function resolveLabPlanAndInterfacing(rawObj: any): {
   const machineInterfacingEnabled =
     rawObj.machine_interfacing === true ||
     rawObj.machine_interfacing_enabled === true ||
+    rawObj.machine_interface_active === true ||
     (isActivated && isPro);
 
   return {
@@ -588,7 +593,7 @@ export default function ClientLabPortal() {
     setTodayStr(iso);
     setVisitDate(iso);
     setCurrentMonthKey(iso.slice(0, 7));
-    initLabPortal();
+    void initLabPortal();
 
     const handlePlanSyncEvent = () => {
       if (typeof window === 'undefined') return;
@@ -977,10 +982,11 @@ export default function ClientLabPortal() {
   }
 
   const remainingDays = useMemo(() => {
-    if (!subscriptionEndsAt) return 7;
-    const diffMs = new Date(subscriptionEndsAt).getTime() - Date.now();
+    if (!subscriptionEndsAt || !todayStr) return 7;
+    const diffMs =
+      new Date(subscriptionEndsAt).getTime() - new Date(`${todayStr}T00:00:00`).getTime();
     return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-  }, [subscriptionEndsAt]);
+  }, [subscriptionEndsAt, todayStr]);
 
   const isSubscriptionExpired = remainingDays <= 0;
 

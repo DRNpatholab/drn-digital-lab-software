@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import {
@@ -9,7 +9,7 @@ import {
   verifyAccountOtp,
 } from "@/lib/LabPlanGuard";
 
-interface LabSaasControlsProps {
+export interface LabSaasControlsProps {
   onAnalyzerReadings?: (readings: Record<string, string>) => void;
   planTier?: string;
 }
@@ -267,6 +267,7 @@ export default function LabSaasControls({
   const [devOtpInput, setDevOtpInput] = useState("");
   const [devOtpVerified, setDevOtpVerified] = useState(false);
   const [devStatusMsg, setDevStatusMsg] = useState("");
+  const checkedDeviceForAcctRef = useRef<string>("");
 
   const [serialLog, setSerialLog] = useState("");
   const [liveReadings, setLiveReadings] = useState<Record<string, string>>({});
@@ -286,7 +287,7 @@ export default function LabSaasControls({
   };
 
   const readDevicesForLab = (labObj: any): TrackedDeviceSession[] => {
-    if (typeof window === "undefined") return [];
+    if (typeof window === "undefined" || !labObj) return [];
     try {
       const raw = localStorage.getItem(getDeviceStorageKey(labObj));
       const arr = raw ? JSON.parse(raw) : [];
@@ -297,13 +298,26 @@ export default function LabSaasControls({
   };
 
   const writeDevicesForLab = (labObj: any, list: TrackedDeviceSession[]) => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !labObj) return;
     localStorage.setItem(getDeviceStorageKey(labObj), JSON.stringify(list));
     setActiveDevices(list);
   };
 
-  const registerOrCheckDeviceSession = (labObj: any, planOverride?: string) => {
+  const registerOrCheckDeviceSession = (
+    labObj: any,
+    planOverride?: string,
+    forceCheck = false
+  ) => {
     if (!labObj || typeof window === "undefined") return;
+    const acctKey = `${String(
+      labObj?.username || labObj?.id || labObj?.lab_name || "default_lab"
+    ).toLowerCase()}:${currentDeviceId}`;
+
+    if (!forceCheck && checkedDeviceForAcctRef.current === acctKey) {
+      setActiveDevices(readDevicesForLab(labObj));
+      return;
+    }
+
     const limits = getPlanDeviceLimits(
       planOverride || planTier || labObj.plan || labObj.plan_tier
     );
@@ -319,6 +333,7 @@ export default function LabSaasControls({
         lastActiveAt: new Date().toLocaleString(),
       };
       writeDevicesForLab(labObj, updated);
+      checkedDeviceForAcctRef.current = acctKey;
       return;
     }
 
@@ -326,6 +341,7 @@ export default function LabSaasControls({
     const maxForKind =
       currentDeviceKind === "computer" ? limits.computers : limits.mobiles;
 
+    checkedDeviceForAcctRef.current = acctKey;
     setActiveDevices(list);
     setDevOtpSent(false);
     setDevOtpVerified(false);
@@ -452,18 +468,20 @@ export default function LabSaasControls({
 
   const emitAnalyzerReadings = (incoming: Record<string, string>) => {
     if (Object.keys(incoming).length === 0) return;
-    const merged = { ...liveReadings, ...incoming };
-    setLiveReadings(merged);
-    if (onAnalyzerReadings) onAnalyzerReadings(merged);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(
-        new CustomEvent("drn-analyzer-readings", { detail: merged })
-      );
-      const filled = autoFillMatchingInputs(incoming);
-      if (filled > 0) {
-        setSerialLog(`Auto-filled ${filled} matching input field(s) on page.`);
+    setLiveReadings((prev) => {
+      const merged = { ...prev, ...incoming };
+      if (onAnalyzerReadings) onAnalyzerReadings(merged);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("drn-analyzer-readings", { detail: merged })
+        );
+        const filled = autoFillMatchingInputs(incoming);
+        if (filled > 0) {
+          setSerialLog(`Auto-filled ${filled} matching input field(s) on page.`);
+        }
       }
-    }
+      return merged;
+    });
   };
 
   const handleSimulateSampleReadings = () => {
@@ -502,7 +520,6 @@ export default function LabSaasControls({
               machineFlag === "0" ? false : unlocked,
           };
           setLabData(hydrated);
-          setActiveDevices(readDevicesForLab(hydrated));
           registerOrCheckDeviceSession(hydrated, planTier);
         }
       } catch {
@@ -523,19 +540,25 @@ export default function LabSaasControls({
             .eq("id", localLab.id)
             .maybeSingle();
           if (freshLab) {
-            const merged = { ...localLab, ...freshLab };
-            setLabData(merged);
-            localStorage.setItem("drn_active_lab", JSON.stringify(merged));
+            setLabData((prev: any) => {
+              const merged = { ...(prev || {}), ...localLab, ...freshLab };
+              localStorage.setItem("drn_active_lab", JSON.stringify(merged));
+              return merged;
+            });
           }
         }
       } catch {
         // Keep local lab state
       }
 
-      const localCfg = JSON.parse(
-        localStorage.getItem("drn_master_config") || "null"
-      );
-      if (localCfg) setMasterCfg((prev: any) => ({ ...prev, ...localCfg }));
+      try {
+        const localCfg = JSON.parse(
+          localStorage.getItem("drn_master_config") || "null"
+        );
+        if (localCfg) setMasterCfg((prev: any) => ({ ...prev, ...localCfg }));
+      } catch {
+        // Ignore parse error
+      }
 
       try {
         const { data: remoteCfg } = await supabase
@@ -585,9 +608,11 @@ export default function LabSaasControls({
         },
         (payload: any) => {
           if (payload?.new) {
-            const merged = { ...(labData || {}), ...payload.new };
-            setLabData(merged);
-            localStorage.setItem("drn_active_lab", JSON.stringify(merged));
+            setLabData((prev: any) => {
+              const merged = { ...(prev || {}), ...payload.new };
+              localStorage.setItem("drn_active_lab", JSON.stringify(merged));
+              return merged;
+            });
           }
         }
       )
@@ -850,6 +875,7 @@ export default function LabSaasControls({
       );
       writeDevicesForLab(labData, remaining);
     }
+    checkedDeviceForAcctRef.current = "";
     localStorage.removeItem("drn_active_lab");
     document.cookie = "drn_role=; path=/; max-age=0";
     router.push("/");
