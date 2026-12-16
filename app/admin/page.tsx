@@ -95,6 +95,12 @@ function makeUuid(): string {
   });
 }
 
+function setDaysFromToday(days: number): string {
+  const base = new Date();
+  base.setDate(base.getDate() + Math.max(0, Number(days) || 0));
+  return base.toISOString().split("T")[0];
+}
+
 function addDays(baseDateStr: string | undefined, days: number): string {
   const now = new Date();
   const base =
@@ -204,7 +210,7 @@ function buildLabDbPayload(lab: LabClient): Record<string, any> {
     password: lab.password,
     phone: lab.phone || "",
     plan: lab.plan,
-    expiry_date: lab.expiry_date || addDays(undefined, 7),
+    expiry_date: lab.expiry_date || setDaysFromToday(7),
     monthly_limit: Number(lab.monthly_limit ?? 500),
     extra_credits: Number(lab.extra_credits ?? 0),
     machine_interface_active: Boolean(lab.machine_interface_active),
@@ -212,36 +218,15 @@ function buildLabDbPayload(lab: LabClient): Record<string, any> {
 }
 
 async function upsertLabsWithFallback(payloads: Record<string, any>[]) {
-  let currentPayloads = payloads.map((p) => ({ ...p }));
+  const firstTry = await supabase
+    .from("labs")
+    .upsert(payloads, { onConflict: "id" })
+    .select("*");
 
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const res = await supabase
-      .from("labs")
-      .upsert(currentPayloads, { onConflict: "id" })
-      .select("*");
-
-    if (!res.error) {
-      return { data: res.data || currentPayloads, error: null };
-    }
-
-    const msg = res.error.message || "";
-    const missingColMatch = msg.match(
-      /Could not find the '([^']+)' column of 'labs'/i
-    );
-    if (missingColMatch && missingColMatch[1]) {
-      const badCol = missingColMatch[1];
-      currentPayloads = currentPayloads.map((row) => {
-        const copy = { ...row };
-        delete copy[badCol];
-        return copy;
-      });
-      continue;
-    }
-
-    return { data: null, error: res.error };
+  if (!firstTry.error) {
+    return { data: firstTry.data || payloads, error: null };
   }
 
-  // Final fallback to minimal core columns
   const minimalPayloads = payloads.map((p) => ({
     id: p.id,
     lab_name: p.lab_name,
@@ -249,16 +234,16 @@ async function upsertLabsWithFallback(payloads: Record<string, any>[]) {
     phone: p.phone,
   }));
 
-  const finalTry = await supabase
+  const secondTry = await supabase
     .from("labs")
     .upsert(minimalPayloads, { onConflict: "id" })
     .select("*");
 
-  if (!finalTry.error) {
-    return { data: finalTry.data || payloads, error: null };
+  if (!secondTry.error) {
+    return { data: secondTry.data || payloads, error: null };
   }
 
-  return { data: null, error: finalTry.error };
+  return { data: null, error: firstTry.error };
 }
 
 export default function MasterAdminDashboard() {
@@ -331,58 +316,16 @@ export default function MasterAdminDashboard() {
     }
 
     if (labRows && labRows.length > 0) {
-      const normalized = labRows.map((row: any) => {
-        const localMatch = localNormalized.find(
-          (loc) =>
-            loc.id === row.id ||
-            (loc.lab_name &&
-              row.lab_name &&
-              loc.lab_name.toLowerCase() === row.lab_name.toLowerCase())
-        );
-        const norm = normalizeLabRow(row);
-        return {
-          ...norm,
-          username: norm.username || localMatch?.username || "",
-          password: norm.password || localMatch?.password || "",
-          email: norm.email || localMatch?.email || "",
-          city: norm.city || localMatch?.city || "",
-          plan: row.plan || localMatch?.plan || norm.plan,
-          expiry_date:
-            row.expiry_date || localMatch?.expiry_date || norm.expiry_date,
-          monthly_limit:
-            row.monthly_limit ?? localMatch?.monthly_limit ?? norm.monthly_limit,
-          extra_credits:
-            row.extra_credits ?? localMatch?.extra_credits ?? norm.extra_credits,
-          machine_interface_active:
-            row.machine_interface_active ??
-            localMatch?.machine_interface_active ??
-            norm.machine_interface_active,
-        };
-      });
+      const normalized = labRows.map(normalizeLabRow);
       setLabs(normalized);
       localStorage.setItem("drn_saas_labs", JSON.stringify(normalized));
     } else if (localNormalized.length > 0) {
       const payloads = localNormalized.map(buildLabDbPayload);
-      const { data: upserted, error: pushErr } = await upsertLabsWithFallback(
-        payloads
-      );
+      const { data: upserted, error: pushErr } =
+        await upsertLabsWithFallback(payloads);
 
       if (!pushErr && upserted) {
-        const synced = localNormalized.map((loc, idx) => ({
-          ...loc,
-          ...(upserted[idx] ? normalizeLabRow(upserted[idx]) : {}),
-          username: upserted[idx]?.username || loc.username,
-          password: upserted[idx]?.password || loc.password,
-          email: loc.email || "",
-          city: loc.city || "",
-          plan: upserted[idx]?.plan || loc.plan,
-          expiry_date: upserted[idx]?.expiry_date || loc.expiry_date,
-          monthly_limit: upserted[idx]?.monthly_limit ?? loc.monthly_limit,
-          extra_credits: upserted[idx]?.extra_credits ?? loc.extra_credits,
-          machine_interface_active:
-            upserted[idx]?.machine_interface_active ??
-            loc.machine_interface_active,
-        }));
+        const synced = upserted.map(normalizeLabRow);
         setLabs(synced);
         localStorage.setItem("drn_saas_labs", JSON.stringify(synced));
         flash(`Synced ${synced.length} local lab(s) to Supabase cloud!`);
@@ -493,12 +436,11 @@ export default function MasterAdminDashboard() {
       if (error) {
         flash(`Supabase save failed: ${error.message}`);
       } else if (savedRows && savedRows[0]) {
-        const rowNorm: LabClient = {
+        const rowNorm = {
           ...normalizeLabRow(savedRows[0]),
           username: savedRows[0].username || target.username,
           password: savedRows[0].password || target.password,
-          email: savedRows[0].email || target.email || "",
-          city: savedRows[0].city || target.city || "",
+          email: savedRows[0].email || target.email,
           plan: savedRows[0].plan || target.plan,
           expiry_date: savedRows[0].expiry_date || target.expiry_date,
           monthly_limit: savedRows[0].monthly_limit ?? target.monthly_limit,
@@ -512,6 +454,7 @@ export default function MasterAdminDashboard() {
         );
         setLabs(finalList);
         localStorage.setItem("drn_saas_labs", JSON.stringify(finalList));
+        syncActiveLabBrowserState(rowNorm, false);
         flash(`Saved "${rowNorm.lab_name}" to Supabase cloud!`);
       }
     }
@@ -523,8 +466,7 @@ export default function MasterAdminDashboard() {
       const rawLocal: any[] = JSON.parse(
         localStorage.getItem("drn_saas_labs") || "[]"
       );
-      const sourceList =
-        labs.length > 0 ? labs : rawLocal.map(normalizeLabRow);
+      const sourceList = labs.length > 0 ? labs : rawLocal.map(normalizeLabRow);
       if (sourceList.length === 0) {
         flash("No labs to sync yet. Create a lab first.");
         return;
@@ -536,23 +478,7 @@ export default function MasterAdminDashboard() {
         flash(`Cloud sync failed: ${error.message}`);
         return;
       }
-      const synced = sourceList.map((src, idx) => {
-        const dbRow = data && data[idx] ? data[idx] : {};
-        return {
-          ...src,
-          ...normalizeLabRow(dbRow),
-          username: dbRow.username || src.username,
-          password: dbRow.password || src.password,
-          email: src.email || "",
-          city: src.city || "",
-          plan: dbRow.plan || src.plan,
-          expiry_date: dbRow.expiry_date || src.expiry_date,
-          monthly_limit: dbRow.monthly_limit ?? src.monthly_limit,
-          extra_credits: dbRow.extra_credits ?? src.extra_credits,
-          machine_interface_active:
-            dbRow.machine_interface_active ?? src.machine_interface_active,
-        };
-      });
+      const synced = (data || payloads).map(normalizeLabRow);
       setLabs(synced);
       localStorage.setItem("drn_saas_labs", JSON.stringify(synced));
       flash(`Synced ${synced.length} lab(s) to Supabase!`);
@@ -646,7 +572,7 @@ export default function MasterAdminDashboard() {
       email: newLab.email.trim(),
       city: newLab.city.trim(),
       plan: newLab.plan,
-      expiry_date: addDays(undefined, Number(newLab.days) || 7),
+      expiry_date: setDaysFromToday(Number(newLab.days) || 7),
       monthly_limit: newLab.plan === "pro" ? 999999 : 500,
       used_entries: 0,
       extra_credits: 0,
@@ -703,12 +629,33 @@ export default function MasterAdminDashboard() {
     });
   };
 
+  const handleSetExactDays = async (lab: LabClient, daysCount: number) => {
+    const safeDays = Math.max(0, Number(daysCount) || 0);
+    const updated: LabClient = {
+      ...lab,
+      plan:
+        safeDays === 0
+          ? "inactive"
+          : lab.plan === "inactive"
+          ? "simple"
+          : lab.plan,
+      expiry_date: setDaysFromToday(safeDays),
+    };
+    await persistLabs(
+      labs.map((l) => (l.id === lab.id ? updated : l)),
+      updated
+    );
+    flash(
+      `Updated "${lab.lab_name}" validity to ${safeDays} day(s) (${updated.expiry_date}).`
+    );
+  };
+
   const triggerActivateSimple = (lab: LabClient, days = modalDurationDays) => {
     const price =
       days >= 365 ? config.simple_yearly_price : config.simple_monthly_price;
     askConfirm(
       "Activate Simple Plan",
-      `Activate / extend the Simple Plan (${days} days) for "${lab.lab_name}"?`,
+      `Activate Simple Plan (${days} days from today) for "${lab.lab_name}"?`,
       "Yes, Activate Simple",
       false,
       async () => {
@@ -716,7 +663,7 @@ export default function MasterAdminDashboard() {
           ...lab,
           plan: "simple",
           monthly_limit: 500,
-          expiry_date: addDays(lab.expiry_date, days),
+          expiry_date: setDaysFromToday(days),
         };
         await persistLabs(
           labs.map((l) => (l.id === lab.id ? updated : l)),
@@ -750,7 +697,7 @@ export default function MasterAdminDashboard() {
       days >= 365 ? config.pro_yearly_price : config.pro_monthly_price;
     askConfirm(
       "Activate Pro Plan",
-      `Activate / extend the Pro Lab Plan (${days} days) for "${lab.lab_name}"?`,
+      `Activate Pro Lab Plan (${days} days from today) for "${lab.lab_name}"?`,
       "Yes, Activate Pro",
       false,
       async () => {
@@ -759,7 +706,7 @@ export default function MasterAdminDashboard() {
           plan: "pro",
           monthly_limit: 999999,
           machine_interface_active: true,
-          expiry_date: addDays(lab.expiry_date, days),
+          expiry_date: setDaysFromToday(days),
         };
         await persistLabs(
           labs.map((l) => (l.id === lab.id ? updated : l)),
@@ -904,12 +851,12 @@ export default function MasterAdminDashboard() {
         if (req.category === "simple") {
           updated.plan = "simple";
           updated.monthly_limit = 500;
-          updated.expiry_date = addDays(targetLab.expiry_date, daysToGrant);
+          updated.expiry_date = setDaysFromToday(daysToGrant);
         } else if (req.category === "pro") {
           updated.plan = "pro";
           updated.monthly_limit = 999999;
           updated.machine_interface_active = true;
-          updated.expiry_date = addDays(targetLab.expiry_date, daysToGrant);
+          updated.expiry_date = setDaysFromToday(daysToGrant);
         } else if (req.category === "credits") {
           updated.extra_credits =
             (targetLab.extra_credits || 0) + (config.credits_pack_size || 100);
@@ -1563,10 +1510,7 @@ export default function MasterAdminDashboard() {
                   <span className="text-xs font-black uppercase text-sky-300">
                     Plan, Credits &amp; Machine Interfacing Controls
                   </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-slate-400">
-                      Duration:
-                    </span>
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={modalDurationDays}
                       onChange={(e) =>
@@ -1574,11 +1518,21 @@ export default function MasterAdminDashboard() {
                       }
                       className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
                     >
+                      <option value={7}>7 Days Trial</option>
                       <option value={30}>1 Month (30d)</option>
                       <option value={90}>3 Months (90d)</option>
                       <option value={180}>6 Months (180d)</option>
                       <option value={365}>1 Year (365d)</option>
                     </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSetExactDays(editingLab, modalDurationDays)
+                      }
+                      className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-bold text-white hover:bg-emerald-500"
+                    >
+                      Set {modalDurationDays}d Now
+                    </button>
                   </div>
                 </div>
 

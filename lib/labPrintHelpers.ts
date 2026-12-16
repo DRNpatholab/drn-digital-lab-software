@@ -526,13 +526,13 @@ async function buildDirectPdfBlob(
         baselineY: number
       ) => {
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.5);
+        doc.setFontSize(8.8);
         doc.setTextColor(2, 6, 23);
         doc.text(label, x, baselineY);
         const labelW = doc.getTextWidth(label);
 
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.5);
+        doc.setFontSize(8.8);
         doc.setTextColor(2, 6, 23);
         doc.text(value, x + labelW + 1.5, baselineY);
       };

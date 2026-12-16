@@ -62,7 +62,6 @@ export async function POST(req: Request) {
           });
 
         if (authError) {
-          // If email already exists in Auth, continue so public.labs can still be created/updated
           const msgLower = authError.message.toLowerCase();
           if (!msgLower.includes('already') && !msgLower.includes('exists')) {
             return NextResponse.json({ error: authError.message }, { status: 400 });
@@ -125,7 +124,6 @@ export async function POST(req: Request) {
       labError = fallbackResult.error;
     }
 
-    // Upsert into public.labs so mobile /admin and /lab login across devices see the lab
     const labsRecord: Record<string, any> = {
       ...(id ? { id: String(id) } : userId ? { id: userId } : {}),
       lab_name: normalizedLabName,
@@ -133,17 +131,10 @@ export async function POST(req: Request) {
       username: normalizedUsername,
       password: cleanPassword || undefined,
       phone: String(phone || '').trim(),
-      email: cleanEmail,
-      address: String(address || '').trim(),
       plan: plan || 'simple',
-      plan_tier: plan_tier || plan || 'simple',
-      status: status || 'active',
-      subscription_status: subscription_status || status || 'active',
-      is_active: is_active !== undefined ? Boolean(is_active) : true,
+      expiry_date: expiry_date || subscription_ends_at || null,
       monthly_limit: Number(monthly_limit ?? 500),
       extra_credits: Number(extra_credits ?? 0),
-      expiry_date: expiry_date || subscription_ends_at || null,
-      subscription_ends_at: subscription_ends_at || expiry_date || null,
       machine_interface_active: Boolean(machine_interface_active),
     };
 
@@ -162,7 +153,6 @@ export async function POST(req: Request) {
       if (!upsertIdErr && upsertedById) {
         syncedLabRow = upsertedById;
       } else {
-        // Fallback if optional columns don't exist in public.labs schema
         const minimalLab: Record<string, any> = {
           id: labsRecord.id,
           lab_name: normalizedLabName,
