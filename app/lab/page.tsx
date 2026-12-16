@@ -820,6 +820,71 @@ export default function ClientLabPortal() {
     };
   }, [router]);
 
+  useEffect(() => {
+    if (authChecking || typeof window === 'undefined') return;
+
+    const activeLocal = JSON.parse(localStorage.getItem('drn_active_lab') || 'null');
+    const targetLabId = String(labId || activeLocal?.id || '').trim();
+    const targetUser = String(
+      labUsername || activeLocal?.username || activeLocal?.email || ''
+    )
+      .trim()
+      .toLowerCase();
+
+    if (!targetLabId && !targetUser) return;
+
+    const supabase = getSupabase();
+    const channel = supabase
+      .channel(`lab-patients-live-${targetLabId || targetUser}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'lab_patients',
+        },
+        (payload: any) => {
+          const row = payload.new || payload.old;
+          if (!row) return;
+
+          const rowLabId = String(row.lab_id || '').trim();
+          const rowUser = String(row.lab_username || '').trim().toLowerCase();
+          const belongsToLab =
+            (targetLabId && rowLabId === targetLabId) ||
+            (targetUser && rowUser === targetUser);
+
+          if (!belongsToLab) return;
+
+          setPatients((prevList) => {
+            let nextList: PatientLabRecord[];
+
+            if (payload.eventType === 'DELETE') {
+              const deletedId = String(payload.old?.id || '');
+              nextList = prevList.filter((p) => String(p.id) !== deletedId);
+            } else if (row?.payload && typeof row.payload === 'object') {
+              const incoming: PatientLabRecord = {
+                ...(row.payload as PatientLabRecord),
+                is_cancelled: Boolean(
+                  row.is_cancelled ?? row.payload.is_cancelled
+                ),
+              };
+              nextList = mergePatientLists([incoming], prevList);
+            } else {
+              return prevList;
+            }
+
+            safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(nextList));
+            return nextList;
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [authChecking, labId, labUsername]);
+
   function savePatientsList(nextList: PatientLabRecord[], changedPatient?: PatientLabRecord) {
     setPatients(nextList);
     safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(nextList));
