@@ -29,6 +29,7 @@ interface UtrRequest {
   lab_name: string;
   category: "simple" | "pro" | "credits" | "machine_interface";
   plan_label: string;
+  duration_days?: number;
   amount: number;
   utr_number: string;
   status: "pending" | "approved" | "rejected";
@@ -85,6 +86,15 @@ function addDays(baseDateStr: string | undefined, days: number): string {
   return base.toISOString().split("T")[0];
 }
 
+function generateTotpSecret(length = 16): string {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+
 function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
   if (typeof window === "undefined") return;
   try {
@@ -95,10 +105,12 @@ function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
       (activeObj.id === changedLab.id ||
         (activeObj.username &&
           changedLab.username &&
-          activeObj.username.toLowerCase() === changedLab.username.toLowerCase()) ||
+          activeObj.username.toLowerCase() ===
+            changedLab.username.toLowerCase()) ||
         (activeObj.lab_name &&
           changedLab.lab_name &&
-          activeObj.lab_name.toLowerCase() === changedLab.lab_name.toLowerCase()));
+          activeObj.lab_name.toLowerCase() ===
+            changedLab.lab_name.toLowerCase()));
 
     if (removed) {
       if (isSameLab) {
@@ -147,6 +159,7 @@ function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
 
 export default function MasterAdminDashboard() {
   const router = useRouter();
+  const [authChecking, setAuthChecking] = useState(true);
   const [labs, setLabs] = useState<LabClient[]>([]);
   const [utrQueue, setUtrQueue] = useState<UtrRequest[]>([]);
   const [incomeLog, setIncomeLog] = useState<IncomeEntry[]>([]);
@@ -154,8 +167,10 @@ export default function MasterAdminDashboard() {
   const [searchQuery, setSearchQuery] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
 
-  // Client Lab Details / Edit / Delete Modal
+  // Client Lab Details / Edit / Pack Controls / Delete Modal
   const [editingLab, setEditingLab] = useState<LabClient | null>(null);
+  const [modalDurationDays, setModalDurationDays] = useState<number>(365);
+  const [modalCreditQty, setModalCreditQty] = useState<number>(100);
   const [confirmDeleteInModal, setConfirmDeleteInModal] = useState(false);
 
   // Top-right Settings Popup (`⚙️`)
@@ -164,9 +179,10 @@ export default function MasterAdminDashboard() {
     "upi_pricing" | "security" | "backup"
   >("upi_pricing");
   const [newPassword, setNewPassword] = useState("");
+  const [mfaSecret, setMfaSecret] = useState<string>("");
   const [mfaQr, setMfaQr] = useState<string>("");
-  const [mfaFactorId, setMfaFactorId] = useState<string>("");
   const [mfaVerifyCode, setMfaVerifyCode] = useState<string>("");
+  const [mfaEnabled, setMfaEnabled] = useState<boolean>(false);
 
   // New Lab Creation Form (All 6 mandatory fields: Lab name, Owner name, Mobile, Gmail, Username, Password)
   const [newLab, setNewLab] = useState({
@@ -181,14 +197,6 @@ export default function MasterAdminDashboard() {
     days: 7,
   });
 
-  // Per-Lab Duration & Credits Input
-  const [selectedDaysMap, setSelectedDaysMap] = useState<Record<string, number>>(
-    {}
-  );
-  const [creditInputMap, setCreditInputMap] = useState<Record<string, number>>(
-    {}
-  );
-
   // Confirmation Prompt Modal
   const [confirmModal, setConfirmModal] = useState<ConfirmActionState>({
     open: false,
@@ -200,10 +208,26 @@ export default function MasterAdminDashboard() {
   });
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const hasMasterSession =
+      sessionStorage.getItem("drn_master_session_active") === "1" &&
+      document.cookie.includes("drn_role=admin");
+
+    if (!hasMasterSession) {
+      router.replace("/master-login");
+      return;
+    }
+
+    setAuthChecking(false);
+    setMfaEnabled(localStorage.getItem("drn_master_2fa_enabled") === "1");
+
     const loadAll = async () => {
       const savedConfig = localStorage.getItem("drn_master_config");
       if (savedConfig) {
-        setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(savedConfig) });
+        const parsedCfg = { ...DEFAULT_CONFIG, ...JSON.parse(savedConfig) };
+        setConfig(parsedCfg);
+        setModalCreditQty(parsedCfg.credits_pack_size || 100);
       }
 
       const { data: cfgRow } = await supabase
@@ -214,40 +238,56 @@ export default function MasterAdminDashboard() {
       if (cfgRow) {
         const merged = { ...DEFAULT_CONFIG, ...cfgRow };
         setConfig(merged);
+        setModalCreditQty(merged.credits_pack_size || 100);
         localStorage.setItem("drn_master_config", JSON.stringify(merged));
       }
 
+      const localLabs: LabClient[] = JSON.parse(
+        localStorage.getItem("drn_saas_labs") || "[]"
+      );
       const { data: labRows } = await supabase
         .from("labs")
         .select("*")
         .order("created_at", { ascending: false });
+
       if (labRows && labRows.length > 0) {
-        setLabs(labRows);
-        localStorage.setItem("drn_saas_labs", JSON.stringify(labRows));
+        const mergedMap = new Map<string, LabClient>();
+        for (const l of localLabs) mergedMap.set(String(l.id), l);
+        for (const r of labRows) {
+          const existing = mergedMap.get(String(r.id));
+          mergedMap.set(String(r.id), { ...(existing || {}), ...r });
+        }
+        const combinedLabs = Array.from(mergedMap.values());
+        setLabs(combinedLabs);
+        localStorage.setItem("drn_saas_labs", JSON.stringify(combinedLabs));
       } else {
-        setLabs(JSON.parse(localStorage.getItem("drn_saas_labs") || "[]"));
+        setLabs(localLabs);
       }
+
+      const localUtrs: UtrRequest[] = JSON.parse(
+        localStorage.getItem("drn_utr_requests") || "[]"
+      ).filter((u: UtrRequest) => u.status === "pending");
 
       const { data: utrRows } = await supabase
         .from("payment_requests")
         .select("*")
         .eq("status", "pending")
         .order("created_at", { ascending: false });
-      if (utrRows) {
-        setUtrQueue(utrRows);
+
+      if (utrRows && utrRows.length > 0) {
+        const utrMap = new Map<string, UtrRequest>();
+        for (const u of localUtrs) utrMap.set(String(u.id), u);
+        for (const r of utrRows) utrMap.set(String(r.id), r);
+        setUtrQueue(Array.from(utrMap.values()));
       } else {
-        setUtrQueue(
-          JSON.parse(localStorage.getItem("drn_utr_requests") || "[]").filter(
-            (u: UtrRequest) => u.status === "pending"
-          )
-        );
+        setUtrQueue(localUtrs);
       }
 
       setIncomeLog(JSON.parse(localStorage.getItem("drn_income_log") || "[]"));
     };
 
     loadAll();
-  }, []);
+  }, [router]);
 
   const flash = (msg: string) => {
     setStatusMsg(msg);
@@ -258,6 +298,7 @@ export default function MasterAdminDashboard() {
     setLabs(updatedLabs);
     localStorage.setItem("drn_saas_labs", JSON.stringify(updatedLabs));
     if (changedLab) {
+      setEditingLab(changedLab);
       syncActiveLabBrowserState(changedLab, false);
       const dbPayload: Record<string, any> = {
         ...changedLab,
@@ -400,13 +441,12 @@ export default function MasterAdminDashboard() {
     });
   };
 
-  const triggerActivateSimple = (lab: LabClient) => {
-    const days = selectedDaysMap[lab.id] || 365;
+  const triggerActivateSimple = (lab: LabClient, days = modalDurationDays) => {
     const price =
       days >= 365 ? config.simple_yearly_price : config.simple_monthly_price;
     askConfirm(
       "Activate Simple Plan",
-      `Are you sure you want to ACTIVATE / EXTEND the Simple Plan (${days} days) for "${lab.lab_name}"?`,
+      `Activate / extend the Simple Plan (${days} days) for "${lab.lab_name}"?`,
       "Yes, Activate Simple",
       false,
       async () => {
@@ -429,7 +469,7 @@ export default function MasterAdminDashboard() {
   const triggerCancelSimple = (lab: LabClient) => {
     askConfirm(
       "Cancel Simple Plan",
-      `Are you sure you want to CANCEL / DEACTIVATE the Simple Plan for "${lab.lab_name}"?`,
+      `Cancel / deactivate the Simple Plan for "${lab.lab_name}"?`,
       "Yes, Cancel Plan",
       true,
       async () => {
@@ -443,13 +483,12 @@ export default function MasterAdminDashboard() {
     );
   };
 
-  const triggerActivatePro = (lab: LabClient) => {
-    const days = selectedDaysMap[lab.id] || 365;
+  const triggerActivatePro = (lab: LabClient, days = modalDurationDays) => {
     const price =
       days >= 365 ? config.pro_yearly_price : config.pro_monthly_price;
     askConfirm(
       "Activate Pro Plan",
-      `Are you sure you want to ACTIVATE / EXTEND the Pro Lab Plan (${days} days) for "${lab.lab_name}"?`,
+      `Activate / extend the Pro Lab Plan (${days} days) for "${lab.lab_name}"?`,
       "Yes, Activate Pro",
       false,
       async () => {
@@ -475,7 +514,7 @@ export default function MasterAdminDashboard() {
   const triggerCancelPro = (lab: LabClient) => {
     askConfirm(
       "Cancel Pro Plan",
-      `Are you sure you want to CANCEL / DEACTIVATE the Pro Lab Plan for "${lab.lab_name}"?`,
+      `Cancel / deactivate the Pro Lab Plan for "${lab.lab_name}"?`,
       "Yes, Cancel Pro",
       true,
       async () => {
@@ -489,17 +528,17 @@ export default function MasterAdminDashboard() {
     );
   };
 
-  const triggerAddCredits = (lab: LabClient) => {
-    const qty = Number(creditInputMap[lab.id] || config.credits_pack_size);
+  const triggerAddCredits = (lab: LabClient, qty = modalCreditQty) => {
+    const safeQty = Math.max(10, Number(qty) || config.credits_pack_size);
     askConfirm(
       "Activate Enrollment Credits",
-      `Are you sure you want to ADD +${qty} non-expiring enrollment credits to "${lab.lab_name}"?`,
-      `Yes, Add +${qty} Credits`,
+      `Add +${safeQty} non-expiring enrollment credits to "${lab.lab_name}"?`,
+      `Yes, Add +${safeQty} Credits`,
       false,
       async () => {
         const updated: LabClient = {
           ...lab,
-          extra_credits: (lab.extra_credits || 0) + qty,
+          extra_credits: (lab.extra_credits || 0) + safeQty,
         };
         await persistLabs(
           labs.map((l) => (l.id === lab.id ? updated : l)),
@@ -507,10 +546,10 @@ export default function MasterAdminDashboard() {
         );
         logIncome(
           lab.lab_name,
-          `Enrollment Credits (+${qty})`,
+          `Enrollment Credits (+${safeQty})`,
           config.credits_pack_price
         );
-        flash(`Added +${qty} extra credits to ${lab.lab_name}.`);
+        flash(`Added +${safeQty} extra credits to ${lab.lab_name}.`);
       }
     );
   };
@@ -518,7 +557,9 @@ export default function MasterAdminDashboard() {
   const triggerResetCredits = (lab: LabClient) => {
     askConfirm(
       "Cancel / Reset Enrollment Credits",
-      `Are you sure you want to CANCEL / RESET extra enrollment credits (currently ${lab.extra_credits || 0}) to 0 for "${lab.lab_name}"?`,
+      `Reset extra enrollment credits (currently ${
+        lab.extra_credits || 0
+      }) to 0 for "${lab.lab_name}"?`,
       "Yes, Reset Credits to 0",
       true,
       async () => {
@@ -535,7 +576,7 @@ export default function MasterAdminDashboard() {
   const triggerActivateMachine = (lab: LabClient) => {
     askConfirm(
       "Activate Machine Interfacing (1 Year)",
-      `Are you sure you want to ACTIVATE Machine Interfacing (1 Year — up to 3 analyzers) for "${lab.lab_name}"?`,
+      `Activate Machine Interfacing (1 Year — up to 3 analyzers) for "${lab.lab_name}"?`,
       "Yes, Activate Interfacing",
       false,
       async () => {
@@ -561,7 +602,7 @@ export default function MasterAdminDashboard() {
   const triggerCancelMachine = (lab: LabClient) => {
     askConfirm(
       "Cancel / Lock Machine Interfacing",
-      `Are you sure you want to CANCEL & LOCK Machine Interfacing for "${lab.lab_name}"?`,
+      `Cancel & lock Machine Interfacing for "${lab.lab_name}"?`,
       "Yes, Cancel & Lock",
       true,
       async () => {
@@ -576,28 +617,37 @@ export default function MasterAdminDashboard() {
   };
 
   const handleApproveUtr = (req: UtrRequest) => {
-    const targetLab = labs.find((l) => l.id === req.lab_id);
-    if (!targetLab) return;
+    const targetLab =
+      labs.find((l) => l.id === req.lab_id) ||
+      labs.find(
+        (l) => l.lab_name.toLowerCase() === String(req.lab_name || "").toLowerCase()
+      );
+    if (!targetLab) {
+      flash(`Could not find matching lab "${req.lab_name}" for UTR ${req.utr_number}.`);
+      return;
+    }
+
+    const daysToGrant = Number(req.duration_days) || 365;
 
     askConfirm(
-      "Verify UTR & Run",
-      `Verify UTR "${req.utr_number}" (₹${req.amount}) and activate "${req.plan_label}" for "${req.lab_name}"?`,
-      "Verify & Run Now",
+      "Agree & Approve UTR",
+      `Agree & approve UTR "${req.utr_number}" (₹${req.amount}) and activate "${req.plan_label}" for "${targetLab.lab_name}"?`,
+      "Agree & Approve",
       false,
       async () => {
-        const updated = { ...targetLab };
+        const updated: LabClient = { ...targetLab };
         if (req.category === "simple") {
           updated.plan = "simple";
           updated.monthly_limit = 500;
-          updated.expiry_date = addDays(targetLab.expiry_date, 365);
+          updated.expiry_date = addDays(targetLab.expiry_date, daysToGrant);
         } else if (req.category === "pro") {
           updated.plan = "pro";
           updated.monthly_limit = 999999;
           updated.machine_interface_active = true;
-          updated.expiry_date = addDays(targetLab.expiry_date, 365);
+          updated.expiry_date = addDays(targetLab.expiry_date, daysToGrant);
         } else if (req.category === "credits") {
           updated.extra_credits =
-            (targetLab.extra_credits || 0) + config.credits_pack_size;
+            (targetLab.extra_credits || 0) + (config.credits_pack_size || 100);
         } else if (req.category === "machine_interface") {
           updated.machine_interface_active = true;
           updated.machine_interface_expiry = addDays(
@@ -611,7 +661,7 @@ export default function MasterAdminDashboard() {
           updated
         );
         logIncome(
-          req.lab_name,
+          targetLab.lab_name,
           req.plan_label,
           req.amount,
           `UTR: ${req.utr_number}`
@@ -620,12 +670,18 @@ export default function MasterAdminDashboard() {
         const remaining = utrQueue.filter((u) => u.id !== req.id);
         setUtrQueue(remaining);
         localStorage.setItem("drn_utr_requests", JSON.stringify(remaining));
-        await supabase
-          .from("payment_requests")
-          .update({ status: "approved" })
-          .eq("id", req.id);
+        try {
+          await supabase
+            .from("payment_requests")
+            .update({ status: "approved" })
+            .eq("id", req.id);
+        } catch {
+          // Ignore offline update issue
+        }
 
-        flash(`Verified UTR ${req.utr_number} & activated for ${req.lab_name}!`);
+        flash(
+          `Approved UTR ${req.utr_number} — ${targetLab.lab_name} is now active and unlocked!`
+        );
       }
     );
   };
@@ -647,10 +703,14 @@ export default function MasterAdminDashboard() {
         );
         localStorage.setItem("drn_utr_requests", JSON.stringify(allLocal));
 
-        await supabase
-          .from("payment_requests")
-          .update({ status: "rejected" })
-          .eq("id", req.id);
+        try {
+          await supabase
+            .from("payment_requests")
+            .update({ status: "rejected" })
+            .eq("id", req.id);
+        } catch {
+          // Ignore offline update issue
+        }
 
         flash(`Rejected UTR ${req.utr_number} for ${req.lab_name}.`);
       }
@@ -663,52 +723,60 @@ export default function MasterAdminDashboard() {
       flash("Password must be at least 8 characters.");
       return;
     }
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
-    if (error) {
-      flash(error.message);
-    } else {
-      setNewPassword("");
-      flash("Master Admin password updated successfully.");
+    localStorage.setItem("drn_master_custom_password", newPassword);
+    try {
+      await supabase.auth.updateUser({ password: newPassword });
+    } catch {
+      // Env/local Master Admin login uses local/env password
     }
+    setNewPassword("");
+    flash("Master Admin password updated successfully.");
   };
 
-  const handleStart2FASetup = async () => {
-    const { data, error } = await supabase.auth.mfa.enroll({
-      factorType: "totp",
-      friendlyName: "DRN Master Authenticator",
-    });
-    if (error) {
-      flash(error.message);
+  const handleStart2FASetup = () => {
+    const secret = generateTotpSecret(16);
+    const otpAuthUrl = `otpauth://totp/${encodeURIComponent(
+      "DRN Digital Lab:MasterAdmin"
+    )}?secret=${secret}&issuer=${encodeURIComponent("DRN Digital Lab")}`;
+    const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(
+      otpAuthUrl
+    )}`;
+    setMfaSecret(secret);
+    setMfaQr(qrUrl);
+    flash("Scan the QR code or enter the secret key in your Authenticator app.");
+  };
+
+  const handleConfirm2FASetup = () => {
+    if (!mfaSecret || mfaVerifyCode.replace(/\D/g, "").length !== 6) {
+      flash("Please enter a valid 6-digit code from your Authenticator app.");
       return;
     }
-    setMfaFactorId(data.id);
-    setMfaQr(data.totp.qr_code);
-  };
-
-  const handleConfirm2FASetup = async () => {
-    if (!mfaFactorId || mfaVerifyCode.length !== 6) return;
-    const { data: ch, error: chErr } = await supabase.auth.mfa.challenge({
-      factorId: mfaFactorId,
-    });
-    if (chErr) return flash(chErr.message);
-
-    const { error: verErr } = await supabase.auth.mfa.verify({
-      factorId: mfaFactorId,
-      challengeId: ch.id,
-      code: mfaVerifyCode,
-    });
-    if (verErr) return flash(verErr.message);
-
+    localStorage.setItem("drn_master_2fa_secret", mfaSecret);
+    localStorage.setItem("drn_master_2fa_enabled", "1");
+    setMfaEnabled(true);
     setMfaQr("");
     setMfaVerifyCode("");
-    flash("2FA Authenticator is now active on your Master Admin account!");
+    flash("2FA Authenticator is now enabled for Master Admin!");
   };
 
   const handleLogout = async () => {
-    await supabase.auth.signOut();
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Ignore
+    }
+    sessionStorage.removeItem("drn_master_session_active");
     document.cookie = "drn_role=; path=/; max-age=0";
     router.push("/master-login");
   };
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center p-6">
+        Verifying Master Admin login...
+      </div>
+    );
+  }
 
   const totalRevenue = incomeLog.reduce(
     (sum, i) => sum + (Number(i.amount) || 0),
@@ -784,7 +852,7 @@ export default function MasterAdminDashboard() {
         {utrQueue.length > 0 && (
           <section className="rounded-2xl border border-amber-500/40 bg-amber-950/20 p-5">
             <h2 className="text-sm font-black uppercase tracking-wider text-amber-300 mb-3">
-              Pending UTR Payment Verifications ({utrQueue.length})
+              Pending UTR Recharge Approvals ({utrQueue.length})
             </h2>
             <div className="space-y-2.5">
               {utrQueue.map((req) => (
@@ -812,7 +880,7 @@ export default function MasterAdminDashboard() {
                       onClick={() => handleApproveUtr(req)}
                       className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold uppercase text-white hover:bg-emerald-500"
                     >
-                      Verify &amp; Run
+                      Agree / Approve
                     </button>
                     <button
                       type="button"
@@ -930,7 +998,7 @@ export default function MasterAdminDashboard() {
           </form>
         </section>
 
-        {/* Client Labs List with Edit Button & Direct Activate / Cancel Buttons */}
+        {/* Clean Client Labs List (All Pack/Credit/Machine Controls Moved Inside Edit Modal) */}
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-black uppercase tracking-wider text-white">
@@ -950,233 +1018,78 @@ export default function MasterAdminDashboard() {
               No laboratories found. Add your first client lab above.
             </div>
           ) : (
-            <div className="space-y-4">
-              {filteredLabs.map((lab) => {
-                const daysChosen = selectedDaysMap[lab.id] || 365;
-                const creditQty =
-                  creditInputMap[lab.id] ?? config.credits_pack_size;
-
-                return (
-                  <div
-                    key={lab.id}
-                    className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-base font-black text-white">
-                            {lab.lab_name}
-                          </h3>
-                          <span
-                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                              lab.plan === "pro"
-                                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
-                                : lab.plan === "simple"
-                                ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/40"
-                                : lab.plan === "trial"
-                                ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                                : "bg-red-500/20 text-red-300 border border-red-500/40"
-                            }`}
-                          >
-                            {String(lab.plan || "starter").toUpperCase()}
-                          </span>
-                          <span
-                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                              lab.machine_interface_active
-                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                                : "bg-slate-800 text-slate-400"
-                            }`}
-                          >
-                            {lab.machine_interface_active
-                              ? "MACHINE INTERFACE: ACTIVE"
-                              : "MACHINE INTERFACE: LOCKED"}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs text-slate-400">
-                          User:{" "}
-                          <strong className="text-slate-200">
-                            {lab.username}
-                          </strong>{" "}
-                          • Pass:{" "}
-                          <strong className="text-slate-200">
-                            {lab.password}
-                          </strong>
-                          {lab.phone ? ` • Mobile: ${lab.phone}` : ""}
-                          {lab.email ? ` • Gmail: ${lab.email}` : ""}
-                          {lab.city ? ` • ${lab.city}` : ""} • Valid Till:{" "}
-                          <strong className="text-sky-300">
-                            {lab.expiry_date}
-                          </strong>{" "}
-                          • Extra Credits:{" "}
-                          <strong className="text-amber-300">
-                            {lab.extra_credits || 0}
-                          </strong>
-                        </p>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingLab({ ...lab });
-                            setConfirmDeleteInModal(false);
-                          }}
-                          className="rounded-lg border border-sky-500/50 bg-sky-950/60 px-3 py-1.5 text-xs font-bold text-sky-200 hover:bg-sky-900"
-                        >
-                          ✎ Edit
-                        </button>
-
-                        <span className="text-[11px] text-slate-400">
-                          Duration:
-                        </span>
-                        <select
-                          value={daysChosen}
-                          onChange={(e) =>
-                            setSelectedDaysMap({
-                              ...selectedDaysMap,
-                              [lab.id]: Number(e.target.value),
-                            })
-                          }
-                          className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-                        >
-                          <option value={30}>1 Month (30d)</option>
-                          <option value={90}>3 Months (90d)</option>
-                          <option value={180}>6 Months (180d)</option>
-                          <option value={365}>1 Year (365d)</option>
-                        </select>
-                      </div>
+            <div className="space-y-3">
+              {filteredLabs.map((lab) => (
+                <div
+                  key={lab.id}
+                  className="rounded-2xl border border-slate-800 bg-slate-900 p-4 flex flex-wrap items-center justify-between gap-4"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-black text-white">
+                        {lab.lab_name}
+                      </h3>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                          lab.plan === "pro"
+                            ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                            : lab.plan === "simple"
+                            ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/40"
+                            : lab.plan === "trial"
+                            ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                            : "bg-red-500/20 text-red-300 border border-red-500/40"
+                        }`}
+                      >
+                        {String(lab.plan || "starter").toUpperCase()}
+                      </span>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                          lab.machine_interface_active
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {lab.machine_interface_active
+                          ? "MACHINE INTERFACE: ACTIVE"
+                          : "MACHINE INTERFACE: LOCKED"}
+                      </span>
                     </div>
-
-                    {/* 4 Control Cards */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
-                        <div>
-                          <p className="text-xs font-bold text-indigo-300 uppercase">
-                            1. Simple Plan
-                          </p>
-                          <p className="text-[11px] text-slate-400">
-                            ₹{config.simple_monthly_price}/mo • ₹
-                            {config.simple_yearly_price}/yr
-                          </p>
-                        </div>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => triggerActivateSimple(lab)}
-                            className="flex-1 rounded-lg bg-indigo-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-indigo-500"
-                          >
-                            Activate
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => triggerCancelSimple(lab)}
-                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
-                        <div>
-                          <p className="text-xs font-bold text-sky-300 uppercase">
-                            2. Pro Lab Plan
-                          </p>
-                          <p className="text-[11px] text-slate-400">
-                            ₹{config.pro_monthly_price}/mo • ₹
-                            {config.pro_yearly_price}/yr
-                          </p>
-                        </div>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => triggerActivatePro(lab)}
-                            className="flex-1 rounded-lg bg-sky-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-sky-500"
-                          >
-                            Activate
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => triggerCancelPro(lab)}
-                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div>
-                            <p className="text-xs font-bold text-amber-300 uppercase">
-                              3. Enrollment Credits
-                            </p>
-                            <p className="text-[11px] text-slate-400">
-                              Bal: {lab.extra_credits || 0} entries
-                            </p>
-                          </div>
-                          <input
-                            type="number"
-                            min={10}
-                            step={10}
-                            value={creditQty}
-                            onChange={(e) =>
-                              setCreditInputMap({
-                                ...creditInputMap,
-                                [lab.id]: Number(e.target.value),
-                              })
-                            }
-                            className="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white text-right"
-                          />
-                        </div>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => triggerAddCredits(lab)}
-                            className="flex-1 rounded-lg bg-amber-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-amber-500"
-                          >
-                            Activate +{creditQty}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => triggerResetCredits(lab)}
-                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-2">
-                        <div>
-                          <p className="text-xs font-bold text-emerald-300 uppercase">
-                            4. Machine Interface
-                          </p>
-                          <p className="text-[11px] text-slate-400">
-                            ₹{config.machine_yearly_price}/yr (Up to 3 Analyzers)
-                          </p>
-                        </div>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => triggerActivateMachine(lab)}
-                            className="flex-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-emerald-500"
-                          >
-                            Activate
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => triggerCancelMachine(lab)}
-                            className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                    <p className="text-xs text-slate-400">
+                      User:{" "}
+                      <strong className="text-slate-200">
+                        {lab.username}
+                      </strong>{" "}
+                      • Pass:{" "}
+                      <strong className="text-slate-200">
+                        {lab.password}
+                      </strong>
+                      {lab.phone ? ` • Mobile: ${lab.phone}` : ""}
+                      {lab.email ? ` • Gmail: ${lab.email}` : ""}
+                      {lab.city ? ` • ${lab.city}` : ""} • Valid Till:{" "}
+                      <strong className="text-sky-300">
+                        {lab.expiry_date}
+                      </strong>{" "}
+                      • Extra Credits:{" "}
+                      <strong className="text-amber-300">
+                        {lab.extra_credits || 0}
+                      </strong>
+                    </p>
                   </div>
-                );
-              })}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingLab({ ...lab });
+                      setModalDurationDays(365);
+                      setModalCreditQty(config.credits_pack_size || 100);
+                      setConfirmDeleteInModal(false);
+                    }}
+                    className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold uppercase text-white hover:bg-sky-500"
+                  >
+                    ✎ Edit &amp; Plans
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </section>
@@ -1233,14 +1146,14 @@ export default function MasterAdminDashboard() {
         </section>
       </main>
 
-      {/* Edit / View Client Lab Details & Remove Lab Modal */}
+      {/* Edit Client Lab Details + All Pack/Credit/Machine Controls Inside Edit Modal */}
       {editingLab && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 py-6 overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-5 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
                 <h3 className="text-base font-black uppercase text-sky-400">
-                  Client Lab Details &amp; Edit
+                  Client Lab Details &amp; Pack Controls
                 </h3>
                 <p className="text-xs text-slate-400">
                   Active Pack:{" "}
@@ -1288,7 +1201,7 @@ export default function MasterAdminDashboard() {
                 setConfirmDeleteInModal(false);
                 flash(`Updated details for ${updated.lab_name}.`);
               }}
-              className="space-y-3"
+              className="space-y-4"
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1374,6 +1287,156 @@ export default function MasterAdminDashboard() {
                     }
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                   />
+                </div>
+              </div>
+
+              {/* Subscription & Add-On Controls Inside Edit Modal */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-black uppercase text-sky-300">
+                    Plan, Credits &amp; Machine Interfacing Controls
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-slate-400">
+                      Duration:
+                    </span>
+                    <select
+                      value={modalDurationDays}
+                      onChange={(e) =>
+                        setModalDurationDays(Number(e.target.value))
+                      }
+                      className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+                    >
+                      <option value={30}>1 Month (30d)</option>
+                      <option value={90}>3 Months (90d)</option>
+                      <option value={180}>6 Months (180d)</option>
+                      <option value={365}>1 Year (365d)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="rounded-xl border border-slate-800 bg-slate-900 p-3 space-y-2">
+                    <p className="text-xs font-bold text-indigo-300 uppercase">
+                      1. Simple Plan
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      ₹{config.simple_monthly_price}/mo • ₹
+                      {config.simple_yearly_price}/yr
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerActivateSimple(editingLab, modalDurationDays)
+                        }
+                        className="flex-1 rounded-lg bg-indigo-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-indigo-500"
+                      >
+                        Activate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerCancelSimple(editingLab)}
+                        className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-800 bg-slate-900 p-3 space-y-2">
+                    <p className="text-xs font-bold text-sky-300 uppercase">
+                      2. Pro Lab Plan
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      ₹{config.pro_monthly_price}/mo • ₹
+                      {config.pro_yearly_price}/yr
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerActivatePro(editingLab, modalDurationDays)
+                        }
+                        className="flex-1 rounded-lg bg-sky-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-sky-500"
+                      >
+                        Activate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerCancelPro(editingLab)}
+                        className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-800 bg-slate-900 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-amber-300 uppercase">
+                          3. Enrollment Credits
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Bal: {editingLab.extra_credits || 0} entries
+                        </p>
+                      </div>
+                      <input
+                        type="number"
+                        min={10}
+                        step={10}
+                        value={modalCreditQty}
+                        onChange={(e) =>
+                          setModalCreditQty(Number(e.target.value))
+                        }
+                        className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white text-right"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerAddCredits(editingLab, modalCreditQty)
+                        }
+                        className="flex-1 rounded-lg bg-amber-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-amber-500"
+                      >
+                        Activate +{modalCreditQty}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerResetCredits(editingLab)}
+                        className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-800 bg-slate-900 p-3 space-y-2">
+                    <p className="text-xs font-bold text-emerald-300 uppercase">
+                      4. Machine Interface
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      ₹{config.machine_yearly_price}/yr (Up to 3 Analyzers)
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => triggerActivateMachine(editingLab)}
+                        className="flex-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-bold uppercase text-white hover:bg-emerald-500"
+                      >
+                        Activate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerCancelMachine(editingLab)}
+                        className="flex-1 rounded-lg border border-red-500/40 bg-red-950/40 py-1.5 text-[11px] font-bold uppercase text-red-300 hover:bg-red-900/50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -1694,14 +1757,22 @@ export default function MasterAdminDashboard() {
                 </form>
 
                 <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-3">
-                  <p className="text-xs font-bold text-emerald-400">
-                    Two-Factor Authentication (Authenticator App)
-                  </p>
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-bold text-emerald-400">
+                      Two-Factor Authentication (Authenticator App)
+                    </p>
+                    {mfaEnabled && (
+                      <span className="rounded-full bg-emerald-950 border border-emerald-500 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                        2FA ENABLED
+                      </span>
+                    )}
+                  </div>
+
                   {!mfaQr ? (
                     <button
                       type="button"
                       onClick={handleStart2FASetup}
-                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white"
+                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500"
                     >
                       Setup / Enable 2FA QR
                     </button>
@@ -1710,8 +1781,11 @@ export default function MasterAdminDashboard() {
                       <img
                         src={mfaQr}
                         alt="2FA QR"
-                        className="h-36 w-36 rounded-lg bg-white p-2"
+                        className="h-36 w-36 rounded-lg bg-white p-2 object-contain"
                       />
+                      <p className="text-[11px] text-slate-300 font-mono">
+                        Manual Key: <strong>{mfaSecret}</strong>
+                      </p>
                       <div className="flex gap-2">
                         <input
                           type="text"

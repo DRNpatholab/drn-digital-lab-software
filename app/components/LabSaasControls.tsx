@@ -44,6 +44,49 @@ const PARAMETER_ALIASES: Record<string, string[]> = {
   T4: ["t4"],
 };
 
+function extractRegisteredMobile(labObj: any): string {
+  if (!labObj || typeof labObj !== "object") return "";
+  const candidates = [
+    labObj.otp_mobile,
+    labObj.mobile_otp,
+    labObj.mobile_number,
+    labObj.registered_mobile,
+    labObj.phone,
+    labObj.mobile,
+  ];
+  for (const val of candidates) {
+    const clean = String(val ?? "").trim();
+    if (clean) return clean;
+  }
+  return "";
+}
+
+function extractRegisteredEmail(labObj: any): string {
+  if (!labObj || typeof labObj !== "object") return "";
+  const loginUser = String(labObj.username ?? "").trim().toLowerCase();
+  const candidates = [
+    labObj.otp_email,
+    labObj.gmail_otp,
+    labObj.gmail_id,
+    labObj.registered_email,
+    labObj.email,
+    labObj.gmail,
+  ];
+  for (const val of candidates) {
+    const clean = String(val ?? "").trim();
+    if (!clean) continue;
+    // Never treat the login username as the registered OTP Gmail ID if a separate OTP email exists
+    if (
+      clean.toLowerCase() === loginUser &&
+      (labObj.otp_email || labObj.gmail_id || labObj.registered_email)
+    ) {
+      continue;
+    }
+    return clean;
+  }
+  return "";
+}
+
 function detectCurrentDeviceKind(): "computer" | "mobile" {
   if (typeof window === "undefined") return "computer";
   const ua = navigator.userAgent || "";
@@ -256,7 +299,7 @@ export default function LabSaasControls({
   const [otpStatusMsg, setOtpStatusMsg] = useState("");
   const [newPassword, setNewPassword] = useState("");
 
-  // Device Session Tracking & New Device / Limit Exceeded OTP Modal
+  // Device Session Tracking & Limit Exceeded OTP Modal
   const [activeDevices, setActiveDevices] = useState<TrackedDeviceSession[]>([]);
   const [deviceModalOpen, setDeviceModalOpen] = useState(false);
   const [deviceModalReason, setDeviceModalReason] = useState<
@@ -278,6 +321,9 @@ export default function LabSaasControls({
 
   const effectivePlan = planTier || labData?.plan || labData?.plan_tier;
   const deviceLimitInfo = getPlanDeviceLimits(effectivePlan);
+
+  const registeredMobile = extractRegisteredMobile(labData);
+  const registeredEmail = extractRegisteredEmail(labData);
 
   const getDeviceStorageKey = (labObj: any) => {
     const acct = String(
@@ -301,6 +347,29 @@ export default function LabSaasControls({
     if (typeof window === "undefined" || !labObj) return;
     localStorage.setItem(getDeviceStorageKey(labObj), JSON.stringify(list));
     setActiveDevices(list);
+  };
+
+  const completeCurrentDeviceLogin = (labObj?: any) => {
+    const targetLab = labObj || labData;
+    if (!targetLab) return;
+    const list = readDevicesForLab(targetLab).filter(
+      (d) => d.deviceId !== currentDeviceId
+    );
+    const nextList: TrackedDeviceSession[] = [
+      {
+        deviceId: currentDeviceId,
+        label: currentDeviceLabel,
+        kind: currentDeviceKind,
+        lastActiveAt: new Date().toLocaleString(),
+      },
+      ...list,
+    ];
+    writeDevicesForLab(targetLab, nextList);
+    setDeviceModalOpen(false);
+    setDevOtpSent(false);
+    setDevOtpVerified(false);
+    setDevOtpInput("");
+    setDevStatusMsg("");
   };
 
   const registerOrCheckDeviceSession = (
@@ -342,41 +411,18 @@ export default function LabSaasControls({
       currentDeviceKind === "computer" ? limits.computers : limits.mobiles;
 
     checkedDeviceForAcctRef.current = acctKey;
-    setActiveDevices(list);
-    setDevOtpSent(false);
-    setDevOtpVerified(false);
-    setDevOtpInput("");
-    setDevStatusMsg("");
 
     if (sameKindCount >= maxForKind) {
+      setActiveDevices(list);
+      setDevOtpSent(false);
+      setDevOtpVerified(false);
+      setDevOtpInput("");
+      setDevStatusMsg("");
       setDeviceModalReason("limit_exceeded");
       setDeviceModalOpen(true);
     } else {
-      setDeviceModalReason("new_device");
-      setDeviceModalOpen(true);
+      completeCurrentDeviceLogin(labObj);
     }
-  };
-
-  const completeCurrentDeviceLogin = () => {
-    if (!labData) return;
-    const list = readDevicesForLab(labData).filter(
-      (d) => d.deviceId !== currentDeviceId
-    );
-    const nextList: TrackedDeviceSession[] = [
-      {
-        deviceId: currentDeviceId,
-        label: currentDeviceLabel,
-        kind: currentDeviceKind,
-        lastActiveAt: new Date().toLocaleString(),
-      },
-      ...list,
-    ];
-    writeDevicesForLab(labData, nextList);
-    setDeviceModalOpen(false);
-    setDevOtpSent(false);
-    setDevOtpVerified(false);
-    setDevOtpInput("");
-    setDevStatusMsg("");
   };
 
   const handleRemoveDevice = (targetDeviceId: string) => {
@@ -400,21 +446,7 @@ export default function LabSaasControls({
       currentDeviceKind === "computer" ? limits.computers : limits.mobiles;
 
     if (sameKindCount < maxForKind) {
-      const nextWithCurrent: TrackedDeviceSession[] = [
-        {
-          deviceId: currentDeviceId,
-          label: currentDeviceLabel,
-          kind: currentDeviceKind,
-          lastActiveAt: new Date().toLocaleString(),
-        },
-        ...filtered.filter((d) => d.deviceId !== currentDeviceId),
-      ];
-      writeDevicesForLab(labData, nextWithCurrent);
-      setDeviceModalOpen(false);
-      setDevOtpSent(false);
-      setDevOtpVerified(false);
-      setDevOtpInput("");
-      setDevStatusMsg("");
+      completeCurrentDeviceLogin(labData);
     } else {
       setDevStatusMsg(
         `Removed device. Still at ${sameKindCount}/${maxForKind} ${currentDeviceKind} limit—remove one more to log in.`
@@ -424,9 +456,7 @@ export default function LabSaasControls({
 
   const handleSendDeviceOtp = async (channel: "mobile" | "email") => {
     setDevOtpChannel(channel);
-    const mobile = String(labData?.phone || labData?.mobile || "").trim();
-    const email = String(labData?.email || labData?.gmail || "").trim();
-    const dest = channel === "mobile" ? mobile : email;
+    const dest = channel === "mobile" ? registeredMobile : registeredEmail;
     if (!dest) {
       setDevStatusMsg(
         `No registered ${
@@ -503,19 +533,37 @@ export default function LabSaasControls({
         const localLab = JSON.parse(
           localStorage.getItem("drn_active_lab") || "null"
         );
+        const allSaasLabs = JSON.parse(
+          localStorage.getItem("drn_saas_labs") || "[]"
+        );
+        let mergedLab = localLab;
+        if (localLab && Array.isArray(allSaasLabs)) {
+          const matchedAdmin = allSaasLabs.find(
+            (l: any) =>
+              l.id === localLab.id ||
+              (l.username &&
+                localLab.username &&
+                String(l.username).toLowerCase() ===
+                  String(localLab.username).toLowerCase())
+          );
+          if (matchedAdmin) {
+            mergedLab = { ...localLab, ...matchedAdmin };
+          }
+        }
+
         const machineFlag = localStorage.getItem("drn_machine_interface_active");
-        if (localLab) {
+        if (mergedLab) {
           const planLower = String(
-            planTier || localLab.plan || localLab.plan_tier || ""
+            planTier || mergedLab.plan || mergedLab.plan_tier || ""
           ).toLowerCase();
-          const statusLower = String(localLab.status || "").toLowerCase();
+          const statusLower = String(mergedLab.status || "").toLowerCase();
           const unlocked =
             machineFlag === "1" ||
-            Boolean(localLab.machine_interface_active) ||
-            Boolean(localLab.machine_interfacing) ||
+            Boolean(mergedLab.machine_interface_active) ||
+            Boolean(mergedLab.machine_interfacing) ||
             (planLower === "pro" && statusLower !== "inactive");
           const hydrated = {
-            ...localLab,
+            ...mergedLab,
             machine_interface_active:
               machineFlag === "0" ? false : unlocked,
           };
@@ -657,15 +705,6 @@ export default function LabSaasControls({
     };
   }, [labData?.id, labData?.machine_interface_active]);
 
-  const daysRemaining = (() => {
-    if (!labData?.expiry_date) return 30;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const exp = new Date(labData.expiry_date);
-    exp.setHours(0, 0, 0, 0);
-    return Math.ceil((exp.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-  })();
-
   const planLower = String(effectivePlan || "").toLowerCase();
   const isMachineUnlocked = Boolean(
     labData?.machine_interface_active ||
@@ -794,9 +833,7 @@ export default function LabSaasControls({
 
   const handleSendPasswordOtp = async (channel: "mobile" | "email") => {
     setOtpChannel(channel);
-    const mobile = String(labData?.phone || labData?.mobile || "").trim();
-    const email = String(labData?.email || labData?.gmail || "").trim();
-    const dest = channel === "mobile" ? mobile : email;
+    const dest = channel === "mobile" ? registeredMobile : registeredEmail;
     if (!dest) {
       setOtpStatusMsg(
         `No registered ${
@@ -877,44 +914,13 @@ export default function LabSaasControls({
     }
     checkedDeviceForAcctRef.current = "";
     localStorage.removeItem("drn_active_lab");
+    sessionStorage.removeItem("drn_lab_session_active");
     document.cookie = "drn_role=; path=/; max-age=0";
     router.push("/");
   };
 
-  const registeredMobile = String(labData?.phone || labData?.mobile || "").trim();
-  const registeredEmail = String(labData?.email || labData?.gmail || "").trim();
-
   return (
     <div data-saas-controls="true">
-      {labData && (labData.plan === "inactive" || daysRemaining <= 7) && (
-        <div
-          className={`w-full px-4 py-2.5 text-xs font-bold flex flex-wrap items-center justify-between gap-2 ${
-            labData.plan === "inactive" || daysRemaining < 0
-              ? "bg-red-600 text-white"
-              : "bg-amber-500 text-slate-950"
-          }`}
-        >
-          <span>
-            {labData.plan === "inactive"
-              ? "⛔ Your DRN Digital Lab plan is currently INACTIVE. Please renew or contact Master Admin to reactivate."
-              : daysRemaining < 0
-              ? `⚠️ Your DRN Digital Lab subscription expired on ${labData.expiry_date}. Please renew to continue uninterrupted service.`
-              : `⏰ Reminder: Your ${String(
-                  labData.plan || "trial"
-                ).toUpperCase()} plan expires in ${daysRemaining} day(s) (${
-                  labData.expiry_date
-                }).`}
-          </span>
-          <button
-            type="button"
-            onClick={() => openPaymentPopup("pro")}
-            className="rounded-lg bg-slate-950 px-3 py-1 text-[11px] font-black uppercase text-white hover:bg-slate-800"
-          >
-            Renew / View UPI QR
-          </button>
-        </div>
-      )}
-
       <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 bg-slate-900 border-b border-slate-800">
         {isMachineUnlocked && (
           <button
@@ -1170,7 +1176,7 @@ export default function LabSaasControls({
             {deviceModalReason === "new_device" && devOtpVerified && (
               <button
                 type="button"
-                onClick={completeCurrentDeviceLogin}
+                onClick={() => completeCurrentDeviceLogin()}
                 className="w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold uppercase text-white hover:bg-emerald-500"
               >
                 Continue Login on This Device

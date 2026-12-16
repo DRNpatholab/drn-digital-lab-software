@@ -208,10 +208,16 @@ function detectAutoTitle(
 function resolveLabPlanAndInterfacing(rawObj: any): {
   resolvedTier: 'starter' | 'pro';
   isActive: boolean;
+  isInactivePlan: boolean;
   machineInterfacingEnabled: boolean;
 } {
   if (!rawObj || typeof rawObj !== 'object') {
-    return { resolvedTier: 'starter', isActive: false, machineInterfacingEnabled: false };
+    return {
+      resolvedTier: 'starter',
+      isActive: false,
+      isInactivePlan: false,
+      machineInterfacingEnabled: false,
+    };
   }
   const planStr = String(
     rawObj.plan || rawObj.plan_tier || rawObj.active_pack || ''
@@ -219,24 +225,30 @@ function resolveLabPlanAndInterfacing(rawObj: any): {
   const statusStr = String(
     rawObj.status || rawObj.subscription_status || ''
   ).toLowerCase();
+  const isInactivePlan = planStr === 'inactive' || statusStr === 'inactive';
   const isActivated =
-    rawObj.is_active === true ||
-    rawObj.active === true ||
-    statusStr === 'active' ||
-    statusStr === 'activated' ||
-    statusStr === 'approved';
+    !isInactivePlan &&
+    (rawObj.is_active === true ||
+      rawObj.active === true ||
+      planStr === 'pro' ||
+      planStr === 'simple' ||
+      planStr === 'trial' ||
+      statusStr === 'active' ||
+      statusStr === 'activated' ||
+      statusStr === 'approved');
 
   const isPro = planStr.includes('pro');
   const resolvedTier: 'starter' | 'pro' = isPro ? 'pro' : 'starter';
   const machineInterfacingEnabled =
+    rawObj.machine_interface_active === true ||
     rawObj.machine_interfacing === true ||
     rawObj.machine_interfacing_enabled === true ||
-    rawObj.machine_interface_active === true ||
     (isActivated && isPro);
 
   return {
     resolvedTier,
     isActive: isActivated,
+    isInactivePlan,
     machineInterfacingEnabled,
   };
 }
@@ -400,9 +412,19 @@ function getTodayIso(): string {
 export default function ClientLabPortal() {
   const router = useRouter();
 
+  const [authChecking, setAuthChecking] = useState(true);
   const [activeTab, setActiveTab] = useState<LabViewTab>('enrollment');
   const [showPackageListView, setShowPackageListView] = useState(false);
   const [referralSubView, setReferralSubView] = useState<'referrals' | 'income'>('referrals');
+
+  // Dismissible 7-day expiry warning banner
+  const [dismissedExpiryWarningForDate, setDismissedExpiryWarningForDate] =
+    useState<string>('');
+
+  // Expanded patient details in Patient Summary Details tab
+  const [expandedSummaryPatientId, setExpandedSummaryPatientId] = useState<string | null>(
+    null
+  );
 
   // Row dropdown menus for merged buttons on Today's Summary
   const [openReportMenuId, setOpenReportMenuId] = useState<string | null>(null);
@@ -418,6 +440,7 @@ export default function ClientLabPortal() {
 
   const [labId, setLabId] = useState<string | null>(null);
   const [planTier, setPlanTier] = useState<'starter' | 'pro'>('starter');
+  const [isPlanDeactivated, setIsPlanDeactivated] = useState<boolean>(false);
   const [, setMachineInterfacingUnlocked] = useState<boolean>(false);
   const [labMonthlyLimit, setLabMonthlyLimit] = useState<number>(500);
   const [extraPatientCredits, setExtraPatientCredits] = useState<number>(0);
@@ -589,6 +612,18 @@ export default function ClientLabPortal() {
   }, [gender, age, ageUnit, patientName, titleManuallyEdited]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    // Require active login session before allowing /lab access; otherwise redirect to Welcome & Login page (/)
+    const hasActiveLabObj = Boolean(localStorage.getItem('drn_active_lab'));
+    const hasSessionFlag = sessionStorage.getItem('drn_lab_session_active') === '1';
+    const hasRoleCookie = document.cookie.includes('drn_role=lab');
+
+    if (!hasActiveLabObj || (!hasSessionFlag && !hasRoleCookie)) {
+      router.replace('/');
+      return;
+    }
+
+    setAuthChecking(false);
     const iso = getTodayIso();
     setTodayStr(iso);
     setVisitDate(iso);
@@ -615,9 +650,10 @@ export default function ClientLabPortal() {
             }
           }
           const parsed = normalizeLabMonthlyUsage(activeObj);
-          const { resolvedTier, machineInterfacingEnabled } =
+          const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
             resolveLabPlanAndInterfacing(parsed);
           setPlanTier(resolvedTier);
+          setIsPlanDeactivated(isInactivePlan);
           setMachineInterfacingUnlocked(machineInterfacingEnabled);
           safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
           safeSetLocalStorage(
@@ -640,6 +676,7 @@ export default function ClientLabPortal() {
 
           if (parsed.expiry_date || parsed.subscription_ends_at) {
             setSubscriptionEndsAt(parsed.expiry_date || parsed.subscription_ends_at);
+            setDismissedExpiryWarningForDate('');
           }
         }
       } catch {
@@ -653,7 +690,7 @@ export default function ClientLabPortal() {
       window.removeEventListener('drn-lab-plan-updated', handlePlanSyncEvent);
       window.removeEventListener('storage', handlePlanSyncEvent);
     };
-  }, []);
+  }, [router]);
 
   function savePatientsList(nextList: PatientLabRecord[]) {
     setPatients(nextList);
@@ -750,9 +787,10 @@ export default function ClientLabPortal() {
           safeSetLocalStorage('drn_active_lab', JSON.stringify(normalizedLab));
           if (normalizedLab.id) setLabId(String(normalizedLab.id));
 
-          const { resolvedTier, machineInterfacingEnabled } =
+          const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
             resolveLabPlanAndInterfacing(normalizedLab);
           setPlanTier(resolvedTier);
+          setIsPlanDeactivated(isInactivePlan);
           setMachineInterfacingUnlocked(machineInterfacingEnabled);
           safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
           safeSetLocalStorage(
@@ -783,23 +821,13 @@ export default function ClientLabPortal() {
               normalizedLab.expiry_date || normalizedLab.subscription_ends_at
             );
           }
-        } else {
-          const cachedPlanTier = localStorage.getItem('drn_lab_plan_tier');
-          if (cachedPlanTier === 'pro' || cachedPlanTier === 'starter') {
-            setPlanTier(cachedPlanTier);
-            setMachineInterfacingUnlocked(cachedPlanTier === 'pro');
-          }
 
-          const cachedMonthlyLimit = localStorage.getItem('drn_lab_monthly_limit');
-          if (cachedMonthlyLimit && !Number.isNaN(Number(cachedMonthlyLimit))) {
-            setLabMonthlyLimit(Number(cachedMonthlyLimit));
-          } else {
-            setLabMonthlyLimit(parsedPlatform.starter_monthly_limit);
-          }
-
-          const cachedExtraCredits = localStorage.getItem('drn_lab_extra_credits');
-          if (cachedExtraCredits && !Number.isNaN(Number(cachedExtraCredits))) {
-            setExtraPatientCredits(Number(cachedExtraCredits));
+          if (normalizedLab.lab_name) {
+            setLabProfile((prev) => ({
+              ...prev,
+              lab_name: normalizedLab.lab_name,
+              print_lab_name: normalizedLab.lab_name,
+            }));
           }
         }
 
@@ -871,24 +899,23 @@ export default function ClientLabPortal() {
       const userId = authData?.user?.id || activeLocalLab?.id || null;
       if (userId) setLabId(String(userId));
 
-      if (userId && !String(userId).startsWith('LAB-')) {
+      if (userId) {
         const { data: labsTableData } = await supabase
           .from('labs')
           .select('*')
           .eq('id', userId)
           .maybeSingle();
 
-        const { data: profileTableData } = await supabase
-          .from('lab_profiles')
-          .select('*')
-          .eq('id', userId)
-          .maybeSingle();
+        const { data: profileTableData } = !String(userId).startsWith('LAB-')
+          ? await supabase.from('lab_profiles').select('*').eq('id', userId).maybeSingle()
+          : { data: null };
 
         const combined = { ...(profileTableData || {}), ...(labsTableData || {}) };
         if (combined && (combined.lab_name || combined.id)) {
-          const { resolvedTier, machineInterfacingEnabled } =
+          const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
             resolveLabPlanAndInterfacing(combined);
           setPlanTier(resolvedTier);
+          setIsPlanDeactivated(isInactivePlan);
           setMachineInterfacingUnlocked(machineInterfacingEnabled);
           safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
           safeSetLocalStorage(
@@ -910,6 +937,16 @@ export default function ClientLabPortal() {
             setExtraPatientCredits(ext);
             safeSetLocalStorage('drn_lab_extra_credits', String(ext));
           }
+
+          if (combined.expiry_date || combined.subscription_ends_at) {
+            setSubscriptionEndsAt(combined.expiry_date || combined.subscription_ends_at);
+          }
+
+          const mergedActive = { ...(activeLocalLab || {}), ...combined };
+          safeSetLocalStorage('drn_active_lab', JSON.stringify(mergedActive));
+          window.dispatchEvent(
+            new CustomEvent('drn-lab-plan-updated', { detail: mergedActive })
+          );
 
           setLabProfile((prev) => ({
             ...prev,
@@ -960,18 +997,17 @@ export default function ClientLabPortal() {
               combined.biochemist_signature_url ||
               prev.biochemist_signature_url,
           }));
-          if (combined.expiry_date || combined.subscription_ends_at) {
-            setSubscriptionEndsAt(combined.expiry_date || combined.subscription_ends_at);
-          }
         }
 
-        const { data: b2bRows } = await supabase
-          .from('b2b_partners')
-          .select('*')
-          .order('created_at', { ascending: false });
-        if (b2bRows && b2bRows.length > 0) {
-          setB2BPartners(b2bRows);
-          safeSetLocalStorage('drn_b2b_partners', JSON.stringify(b2bRows));
+        if (!String(userId).startsWith('LAB-')) {
+          const { data: b2bRows } = await supabase
+            .from('b2b_partners')
+            .select('*')
+            .order('created_at', { ascending: false });
+          if (b2bRows && b2bRows.length > 0) {
+            setB2BPartners(b2bRows);
+            safeSetLocalStorage('drn_b2b_partners', JSON.stringify(b2bRows));
+          }
         }
       }
     } catch (err) {
@@ -981,14 +1017,24 @@ export default function ClientLabPortal() {
     }
   }
 
+  // Exact daily countdown from expiry_date (decreases every day)
   const remainingDays = useMemo(() => {
-    if (!subscriptionEndsAt || !todayStr) return 7;
-    const diffMs =
-      new Date(subscriptionEndsAt).getTime() - new Date(`${todayStr}T00:00:00`).getTime();
-    return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    if (!subscriptionEndsAt) return 0;
+    const baseToday = todayStr || getTodayIso();
+    if (!baseToday) return 0;
+    const todayMidnight = new Date(`${baseToday}T00:00:00`).getTime();
+    const expiryDateOnly = String(subscriptionEndsAt).split('T')[0];
+    const expiryMidnight = new Date(`${expiryDateOnly}T00:00:00`).getTime();
+    if (Number.isNaN(expiryMidnight)) return 0;
+    return Math.ceil((expiryMidnight - todayMidnight) / (1000 * 60 * 60 * 24));
   }, [subscriptionEndsAt, todayStr]);
 
-  const isSubscriptionExpired = remainingDays <= 0;
+  const isSubscriptionExpired = isPlanDeactivated || remainingDays <= 0;
+  const showDismissibleExpiryReminder =
+    !isSubscriptionExpired &&
+    remainingDays >= 1 &&
+    remainingDays <= 7 &&
+    dismissedExpiryWarningForDate !== todayStr;
 
   const activeMonthKey = currentMonthKey || todayStr.slice(0, 7);
 
@@ -1090,6 +1136,11 @@ export default function ClientLabPortal() {
 
   function handleEnrollAndProceedToBilling(e: React.FormEvent) {
     e.preventDefault();
+
+    if (isSubscriptionExpired) {
+      openUpgradeModal(planTier === 'pro' ? 'pro' : 'starter');
+      return;
+    }
 
     if (!patientName.trim()) {
       setStatusBanner({ type: 'err', text: 'Patient Full Name is required before Billing.' });
@@ -1797,44 +1848,45 @@ export default function ClientLabPortal() {
         ? `+${platformConfig.credit_pack_entries} Extra Credits Pack`
         : rechargeTier === 'pro'
         ? `Pro Lab — ${selectedPackDays} Days Pack`
-        : `Starter Lab — ${selectedPackDays} Days Pack`;
+        : `Simple Lab — ${selectedPackDays} Days Pack`;
 
-    const paymentEntry = {
-      lab_id: labId,
+    const adminUtrEntry = {
+      id: `UTR-${Date.now()}`,
+      lab_id: labId || 'LAB-UNKNOWN',
       lab_name: labProfile.lab_name,
-      plan_name: planLabel,
-      requested_plan_tier: rechargeTier,
-      credits_added: rechargeTier === 'credits' ? platformConfig.credit_pack_entries : 0,
+      category: rechargeTier === 'starter' ? 'simple' : rechargeTier,
+      plan_label: planLabel,
+      duration_days: rechargeTier === 'credits' ? 0 : selectedPackDays,
       amount: amountVal,
       utr_number: utrInput.trim(),
-      status: 'pending_verification',
-      submitted_at: new Date().toISOString(),
+      status: 'pending',
+      created_at: new Date().toISOString(),
     };
 
     try {
-      const existingQueue =
+      const existingAdminQueue =
         typeof window !== 'undefined'
-          ? JSON.parse(localStorage.getItem('drn_pending_utr_queue') || '[]')
+          ? JSON.parse(localStorage.getItem('drn_utr_requests') || '[]')
           : [];
       safeSetLocalStorage(
-        'drn_pending_utr_queue',
-        JSON.stringify([paymentEntry, ...existingQueue])
+        'drn_utr_requests',
+        JSON.stringify([adminUtrEntry, ...existingAdminQueue])
       );
 
       const supabase = getSupabase();
-      await supabase.from('subscription_payments').insert([paymentEntry]);
+      await supabase.from('payment_requests').insert([adminUtrEntry]);
       setUtrInput('');
       setShowRechargeModal(false);
       setStatusBanner({
         type: 'ok',
-        text: `UTR "${paymentEntry.utr_number}" submitted for ${planLabel}! Master Admin will verify and apply shortly.`,
+        text: `UTR "${adminUtrEntry.utr_number}" submitted for ${planLabel}! Once Master Admin presses Agree / Approve, your software unlocks automatically.`,
       });
     } catch {
       setUtrInput('');
       setShowRechargeModal(false);
       setStatusBanner({
         type: 'ok',
-        text: `UTR "${paymentEntry.utr_number}" saved & queued for Master Admin verification.`,
+        text: `UTR "${adminUtrEntry.utr_number}" saved & queued for Master Admin verification.`,
       });
     } finally {
       setSubmittingUtr(false);
@@ -1847,6 +1899,7 @@ export default function ClientLabPortal() {
     if (typeof window !== 'undefined') {
       localStorage.removeItem('drn_active_lab');
       sessionStorage.removeItem('drn_lab_session_active');
+      document.cookie = 'drn_role=; path=/; max-age=0';
     }
     router.push('/');
   }
@@ -2034,6 +2087,14 @@ export default function ClientLabPortal() {
 
   const rechargeAmountForSelected = getRechargePrice(rechargeTier, selectedPackDays);
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center p-6">
+        Verifying laboratory login session...
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-3 md:p-6">
       <div className="max-w-7xl mx-auto space-y-5">
@@ -2041,6 +2102,34 @@ export default function ClientLabPortal() {
           onAnalyzerReadings={applyAnalyzerReadingsMap}
           planTier={planTier}
         />
+
+        {/* Dismissible 7-Day Expiry Pop-up Banner (with ❌ button when 1–7 days left) */}
+        {showDismissibleExpiryReminder && (
+          <div className="bg-amber-500 text-slate-950 rounded-2xl px-4 py-3 shadow-2xl border-2 border-amber-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs sm:text-sm font-black">
+              ⏰ Subscription Closing Soon: Only {remainingDays} day
+              {remainingDays === 1 ? '' : 's'} left to recharge (Valid till{' '}
+              {subscriptionEndsAt}). Recharge now to avoid service interruption!
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openUpgradeModal(planTier === 'pro' ? 'pro' : 'starter')}
+                className="rounded-xl bg-slate-950 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-slate-800"
+              >
+                Recharge Now
+              </button>
+              <button
+                type="button"
+                title="Close Reminder"
+                onClick={() => setDismissedExpiryWarningForDate(todayStr)}
+                className="rounded-lg bg-slate-950/20 hover:bg-slate-950/35 px-2.5 py-1 text-sm font-black text-slate-950"
+              >
+                ❌
+              </button>
+            </div>
+          </div>
+        )}
 
         <header className="bg-slate-900/95 border border-blue-900/60 rounded-2xl p-4 md:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 shadow-2xl">
           <div>
@@ -2069,7 +2158,7 @@ export default function ClientLabPortal() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {planTier === 'pro' ? (
+            {planTier === 'pro' && !isSubscriptionExpired ? (
               <Link
                 href="/b2b"
                 style={TOP_UTILITY_BLUE_STYLE}
@@ -2090,13 +2179,13 @@ export default function ClientLabPortal() {
 
             <button
               type="button"
-              onClick={() => openUpgradeModal(planTier === 'pro' ? 'pro' : 'credits')}
-              style={TOP_UTILITY_BLUE_STYLE}
+              onClick={() => openUpgradeModal(planTier === 'pro' ? 'pro' : 'starter')}
+              style={isSubscriptionExpired ? RED_BLACK_RADIANT_BTN_STYLE : TOP_UTILITY_BLUE_STYLE}
               className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02]"
             >
               {isSubscriptionExpired
-                ? 'Recharge Expired — Pay Now'
-                : `Subscription (${Math.max(1, remainingDays)}d left)`}
+                ? '0d Left — Compulsory Subscribe'
+                : `Subscription (${remainingDays}d left)`}
             </button>
 
             <button
@@ -2109,1196 +2198,887 @@ export default function ClientLabPortal() {
           </div>
         </header>
 
-        <nav className="flex items-center justify-between gap-1.5 overflow-x-auto bg-slate-900/80 border border-slate-800 rounded-2xl p-2">
-          {navItems.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={tab.action}
-              style={
-                tab.isSelected ? GREEN_BLACK_RADIANT_ACTIVE_STYLE : GREEN_BLACK_RADIANT_STYLE
-              }
-              className="px-3 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
-            >
-              {tab.label}
-            </button>
-          ))}
-        </nav>
-
-        {statusBanner && (
-          <div
-            className={`p-3.5 rounded-xl border text-sm font-semibold flex items-center justify-between ${
-              statusBanner.type === 'ok'
-                ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-200'
-                : 'bg-red-950/80 border-red-500/50 text-red-200'
-            }`}
-          >
-            <span>{statusBanner.text}</span>
-            <button
-              type="button"
-              onClick={() => setStatusBanner(null)}
-              className="text-xs underline ml-4"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {loading ? (
-          <div className="bg-slate-900 rounded-2xl p-8 text-center text-slate-400">
-            Loading DRN Digital Lab workspace...
+        {/* Compulsory Subscription Lock Screen (0 Days Left — NO ❌ button, hides enrollment until approved) */}
+        {isSubscriptionExpired ? (
+          <div className="bg-slate-900 border-2 border-red-500/80 rounded-2xl p-6 md:p-10 text-center space-y-5 shadow-2xl">
+            <div className="inline-block px-4 py-1.5 rounded-full bg-red-950 border border-red-500 text-red-200 text-xs font-black uppercase tracking-wider">
+              ⛔ Subscription Expired (0 Days Left) — Compulsory Recharge Required
+            </div>
+            <h2 className="text-2xl md:text-3xl font-black text-white">
+              Subscribe to Simple Lab or Pro Lab to Continue
+            </h2>
+            <p className="text-sm text-slate-300 max-w-2xl mx-auto">
+              Your subscription period has ended{subscriptionEndsAt ? ` (${subscriptionEndsAt})` : ''}.
+              Patient enrollment is locked until you recharge a Simple or Pro Lab plan and enter your UTR number for Master Admin approval.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+              <button
+                type="button"
+                onClick={() => openUpgradeModal('starter')}
+                style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                className="px-6 py-3 rounded-xl text-sm font-extrabold text-white transition-transform hover:scale-[1.03]"
+              >
+                Subscribe Simple Lab Plan
+              </button>
+              <button
+                type="button"
+                onClick={() => openUpgradeModal('pro')}
+                style={ORANGE_PACKAGE_PILL_STYLE}
+                className="px-6 py-3 rounded-xl text-sm font-extrabold text-white transition-transform hover:scale-[1.03]"
+              >
+                Subscribe Pro Lab Plan (Unlimited + B2B)
+              </button>
+            </div>
           </div>
         ) : (
           <>
-            {activeTab === 'enrollment' && (
-              <form
-                onSubmit={handleEnrollAndProceedToBilling}
-                className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl"
+            <nav className="flex items-center justify-between gap-1.5 overflow-x-auto bg-slate-900/80 border border-slate-800 rounded-2xl p-2">
+              {navItems.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={tab.action}
+                  style={
+                    tab.isSelected ? GREEN_BLACK_RADIANT_ACTIVE_STYLE : GREEN_BLACK_RADIANT_STYLE
+                  }
+                  className="px-3 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </nav>
+
+            {statusBanner && (
+              <div
+                className={`p-3.5 rounded-xl border text-sm font-semibold flex items-center justify-between ${
+                  statusBanner.type === 'ok'
+                    ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-200'
+                    : 'bg-red-950/80 border-red-500/50 text-red-200'
+                }`}
               >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-3">
-                  <div>
-                    <h2 className="text-lg font-bold text-white">Patient Enrollment</h2>
-                    <p className="text-xs text-slate-400">
-                      {planTier === 'pro'
-                        ? 'Pro Lab Active: Unlimited monthly/daily patients & B2B partner samples enabled.'
-                        : `Simple Lab Plan: ${monthlyPatientsCount}/${baseMonthlyAllowance} monthly entries used • Remaining: ${remainingBaseThisMonth} current month + ${remainingExtraCredits} extra credits = ${totalRemainingCredits} remaining.`}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPatientType('Walk-In')}
-                      style={
-                        patientType === 'Walk-In'
-                          ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                          : GREEN_BLACK_RADIANT_STYLE
-                      }
-                      className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white transition-transform hover:scale-[1.03]"
-                    >
-                      Walk-In Patient
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSelectB2BMode}
-                      style={
-                        planTier === 'pro' && patientType === 'B2B'
-                          ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                          : planTier === 'pro'
-                          ? GREEN_BLACK_RADIANT_STYLE
-                          : ORANGE_PACKAGE_PILL_STYLE
-                      }
-                      className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white transition-transform hover:scale-[1.03]"
-                    >
-                      {planTier === 'pro' ? 'B2B Partner Sample' : '🔒 B2B (Pro Only)'}
-                    </button>
-                  </div>
-                </div>
-
-                {isMonthlyQuotaReached && (
-                  <div className="bg-amber-950/70 border border-amber-500/70 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="text-xs font-bold text-amber-200">
-                      Monthly entry limit reached ({monthlyPatientsCount}/{totalMonthlyAllowance}). Buy {platformConfig.credit_pack_entries} extra non-expiring credits for ₹{platformConfig.credit_pack_price} or upgrade to Pro Lab.
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openUpgradeModal('credits')}
-                        style={ORANGE_PACKAGE_PILL_STYLE}
-                        className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
-                      >
-                        Buy {platformConfig.credit_pack_entries} Credits (₹{platformConfig.credit_pack_price})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openUpgradeModal('pro')}
-                        style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
-                        className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
-                      >
-                        Upgrade to Pro
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Visit Date
-                    </label>
-                    <input
-                      type="date"
-                      value={visitDate}
-                      onChange={(e) => setVisitDate(e.target.value)}
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Title (Auto-Selected)
-                    </label>
-                    <select
-                      value={title}
-                      onChange={(e) => {
-                        setTitle(e.target.value);
-                        setTitleManuallyEdited(true);
-                      }}
-                      className={INPUT_FIELD_CLASS}
-                    >
-                      <option>Mr.</option>
-                      <option>Mrs.</option>
-                      <option>Ms.</option>
-                      <option>Master</option>
-                      <option>Baby</option>
-                      <option>Dr.</option>
-                      <option>Mx.</option>
-                    </select>
-                  </div>
-
-                  <div className="md:col-span-2">
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Patient Full Name *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={patientName}
-                      onChange={(e) => setPatientName(e.target.value)}
-                      placeholder="Enter patient name (auto-checks returning patients)"
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-xs font-semibold text-blue-300 mb-1">
-                        Age *
-                      </label>
-                      <input
-                        type="number"
-                        required
-                        min={0}
-                        value={age}
-                        onChange={(e) => setAge(e.target.value)}
-                        placeholder="e.g. 35"
-                        className={INPUT_FIELD_CLASS}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-blue-300 mb-1">
-                        Unit
-                      </label>
-                      <select
-                        value={ageUnit}
-                        onChange={(e) => setAgeUnit(e.target.value)}
-                        className="w-full rounded-lg bg-slate-950 border border-slate-600/90 px-2 py-2 text-sm text-white focus:outline-none focus:border-emerald-400 focus:ring-1 focus:ring-emerald-400/50"
-                      >
-                        <option>Years</option>
-                        <option>Months</option>
-                        <option>Days</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Gender *
-                    </label>
-                    <select
-                      required
-                      value={gender}
-                      onChange={(e) => setGender(e.target.value)}
-                      className={INPUT_FIELD_CLASS}
-                    >
-                      <option value="">-- Select Gender --</option>
-                      <option value="Male">Male</option>
-                      <option value="Female">Female</option>
-                      <option value="Transgender">Transgender</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Mobile / WhatsApp
-                    </label>
-                    <input
-                      type="text"
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      placeholder="10-digit mobile"
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Place / Address
-                    </label>
-                    <input
-                      type="text"
-                      value={address}
-                      onChange={(e) => setAddress(e.target.value)}
-                      placeholder="Village / Town"
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-
-                  <div className="md:col-span-2 relative">
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Referring Doctor (Click to Pick from Chart or Type New)
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={referringDoctor}
-                        onFocus={() => setShowDoctorChart(true)}
-                        onChange={(e) => {
-                          setReferringDoctor(e.target.value);
-                          setShowDoctorChart(true);
-                        }}
-                        placeholder="Self or Dr. Name"
-                        className={INPUT_FIELD_CLASS}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowDoctorChart((prev) => !prev)}
-                        style={TOP_UTILITY_BLUE_STYLE}
-                        className="px-3 py-2 rounded-lg text-xs font-bold text-white whitespace-nowrap shrink-0"
-                      >
-                        Doctors Chart ({doctorChartOptions.length}) ▾
-                      </button>
-                    </div>
-
-                    {showDoctorChart && (
-                      <div className="mt-2 rounded-xl border border-blue-600/60 bg-slate-950 p-3 shadow-2xl space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-bold uppercase text-blue-300">
-                            Select Referring Doctor (Self &amp; Saved Doctors)
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setShowDoctorChart(false)}
-                            className="text-[11px] text-slate-400 hover:text-white"
-                          >
-                            Close ✕
-                          </button>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
-                          {doctorChartOptions.map((doc) => {
-                            const isActiveDoc =
-                              referringDoctor.trim().toLowerCase() === doc.toLowerCase();
-                            return (
-                              <button
-                                key={doc}
-                                type="button"
-                                onClick={() => {
-                                  setReferringDoctor(doc);
-                                  setShowDoctorChart(false);
-                                }}
-                                style={
-                                  isActiveDoc
-                                    ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                                    : GREEN_BLACK_RADIANT_STYLE
-                                }
-                                className="px-3 py-1 rounded-lg text-xs font-bold text-white transition-transform hover:scale-[1.03]"
-                              >
-                                {doc}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {patientType === 'B2B' && planTier === 'pro' && (
-                    <div className="md:col-span-2">
-                      <label className="block text-xs font-semibold text-amber-300 mb-1">
-                        Select Registered B2B Partner Lab / Clinic *
-                      </label>
-                      <div className="flex gap-2">
-                        <select
-                          value={selectedB2BId}
-                          onChange={(e) => setSelectedB2BId(e.target.value)}
-                          className="w-full rounded-lg bg-slate-950 border border-amber-500/60 px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
-                        >
-                          <option value="">-- Choose B2B Partner --</option>
-                          {b2bPartners.map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.partner_name} ({b.discount_percent}% B2B rate)
-                            </option>
-                          ))}
-                        </select>
-                        <Link
-                          href="/b2b"
-                          style={TOP_UTILITY_BLUE_STYLE}
-                          className="px-3 py-2 rounded-lg text-xs font-bold text-white whitespace-nowrap"
-                        >
-                          + New B2B
-                        </Link>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {matchingReturningPatients.length > 0 && (
-                  <div className="bg-blue-950/50 border border-blue-700/60 rounded-xl p-3 space-y-2">
-                    <div className="text-xs font-bold text-blue-200">
-                      Returning Patient Match Found (Click to Autofill):
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {matchingReturningPatients.map((mp) => (
-                        <button
-                          key={mp.id}
-                          type="button"
-                          onClick={() => applyReturningPatient(mp)}
-                          style={GREEN_BLACK_RADIANT_STYLE}
-                          className="px-3 py-1.5 rounded-lg text-xs font-bold text-white"
-                        >
-                          {mp.title} {mp.patient_name} ({mp.phone || mp.reg_no}) — {mp.visit_date}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-800/80">
-                  <button
-                    type="button"
-                    onClick={() => setShowBillCalcModal(true)}
-                    style={SKY_RED_GRADIENT_BTN_STYLE}
-                    className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
-                  >
-                    Bill Calculate
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleResetEnrollmentForm}
-                    style={RED_WHITE_GRADIENT_BTN_STYLE}
-                    className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-slate-950 transition-transform hover:scale-[1.02]"
-                  >
-                    Reset
-                  </button>
-
-                  <button
-                    type="submit"
-                    disabled={isMonthlyQuotaReached}
-                    style={
-                      isMonthlyQuotaReached
-                        ? ORANGE_PACKAGE_PILL_STYLE
-                        : GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                    }
-                    className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02] disabled:opacity-75"
-                  >
-                    {isMonthlyQuotaReached
-                      ? `Monthly Limit Reached (${totalMonthlyAllowance}/mo)`
-                      : 'Enroll & Proceed to Billing'}
-                  </button>
-                </div>
-              </form>
+                <span>{statusBanner.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setStatusBanner(null)}
+                  className="text-xs underline ml-4"
+                >
+                  Dismiss
+                </button>
+              </div>
             )}
 
-            {activeTab === 'billing' && (
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <div className="lg:col-span-2 bg-slate-900/90 border border-blue-900/50 rounded-2xl p-5 space-y-4">
-                  <div className="flex flex-col sm:flex-row gap-3 items-center justify-between">
-                    <input
-                      type="text"
-                      value={testSearch}
-                      onChange={(e) => setTestSearch(e.target.value)}
-                      placeholder="Search 550+ tests (e.g. CBC, Hb, FBS, LFT, KFT, TSH, Widal, Dengue)..."
-                      className={INPUT_FIELD_CLASS}
-                    />
-                    {showPackageListView && (
-                      <button
-                        type="button"
-                        onClick={() => setShowPackageListView(false)}
-                        style={GREEN_BLACK_RADIANT_STYLE}
-                        className="px-4 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0"
-                      >
-                        ← Back to Tests
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {DEPARTMENTS.filter((d) => d !== 'Packages').map((dept) => (
-                      <button
-                        key={dept}
-                        type="button"
-                        onClick={() => {
-                          setShowPackageListView(false);
-                          setSelectedDept(dept);
-                        }}
-                        style={
-                          !showPackageListView && selectedDept === dept
-                            ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                            : GREEN_BLACK_RADIANT_STYLE
-                        }
-                        className="px-3 py-1 rounded-lg text-xs font-bold text-white"
-                      >
-                        {dept}
-                      </button>
-                    ))}
-
-                    <button
-                      type="button"
-                      onClick={() => setShowPackageListView((prev) => !prev)}
-                      style={ORANGE_PACKAGE_PILL_STYLE}
-                      className="px-4 py-1.5 rounded-xl text-sm font-extrabold text-white transition-transform hover:scale-[1.03]"
-                    >
-                      Packages ({allPackages.length})
-                    </button>
-                  </div>
-
-                  {showPackageListView ? (
-                    <div
-                      style={ORANGE_BLACK_RADIANT_STYLE}
-                      className="rounded-2xl p-4 space-y-3"
-                    >
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-extrabold text-white uppercase tracking-wide">
-                          Blood Check Packages — Click Any Package to Load Into Bill
-                        </h3>
+            {loading ? (
+              <div className="bg-slate-900 rounded-2xl p-8 text-center text-slate-400">
+                Loading DRN Digital Lab workspace...
+              </div>
+            ) : (
+              <>
+                {activeTab === 'enrollment' && (
+                  <form
+                    onSubmit={handleEnrollAndProceedToBilling}
+                    className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl"
+                  >
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                      <div>
+                        <h2 className="text-lg font-bold text-white">Patient Enrollment</h2>
+                        <p className="text-xs text-slate-400">
+                          {planTier === 'pro'
+                            ? 'Pro Lab Active: Unlimited monthly/daily patients & B2B partner samples enabled.'
+                            : `Simple Lab Plan: ${monthlyPatientsCount}/${baseMonthlyAllowance} monthly entries used • Remaining: ${remainingBaseThisMonth} current month + ${remainingExtraCredits} extra credits = ${totalRemainingCredits} remaining.`}
+                        </p>
                       </div>
-                      <div className="max-h-[430px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3 pr-1">
-                        {allPackages.map((pkg) => (
-                          <button
-                            key={pkg.id}
-                            type="button"
-                            onClick={() => applyMasterPackageAndReturnToBilling(pkg)}
-                            style={{
-                              background:
-                                'linear-gradient(135deg, #09090b 0%, #431407 55%, #c2410c 100%)',
-                              border: '1px solid rgba(253, 186, 116, 0.65)',
-                            }}
-                            className="p-3.5 rounded-xl text-left flex flex-col justify-between gap-2 transition-transform hover:scale-[1.02]"
-                          >
-                            <div>
-                              <div className="text-sm font-extrabold text-white">{pkg.name}</div>
-                              <div className="text-xs text-orange-100/85 mt-1">
-                                {pkg.description}
-                              </div>
-                            </div>
-                            <div className="pt-2 border-t border-white/15 flex items-center justify-between">
-                              <span className="line-through text-xs text-orange-200/70">
-                                ₹{pkg.mrp}
-                              </span>
-                              <span className="text-base font-extrabold text-amber-300">
-                                ₹{pkg.offerPrice}
-                              </span>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="max-h-[430px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2.5 pr-1">
-                      {filteredCatalogTests.map((t) => {
-                        const isSelected = selectedTests.some((st) => st.id === t.id);
-                        const isFav = favoriteTestIds.includes(t.id);
-                        return (
-                          <div
-                            key={t.id}
-                            className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
-                              isSelected
-                                ? 'bg-emerald-950/70 border-emerald-400'
-                                : 'bg-slate-950/80 border-slate-700/80 hover:border-emerald-700'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => toggleTestInBilling(t)}
-                              className="text-left flex-1 min-w-0"
-                            >
-                              <div className="text-xs font-bold text-white truncate">
-                                {t.name}
-                              </div>
-                              <div className="text-[11px] text-slate-400">
-                                {t.code} • {t.department} •{' '}
-                                <span className="text-emerald-400 font-bold">₹{t.price}</span>
-                              </div>
-                            </button>
 
-                            <button
-                              type="button"
-                              title="Toggle Favourite"
-                              onClick={() =>
-                                setFavoriteTestIds((prev) =>
-                                  prev.includes(t.id)
-                                    ? prev.filter((id) => id !== t.id)
-                                    : [...prev, t.id]
-                                )
-                              }
-                              className="text-xs px-1.5 py-1 rounded text-amber-300 hover:bg-slate-800"
-                            >
-                              {isFav ? '★' : '☆'}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <form
-                  onSubmit={handleSaveBill}
-                  style={GREEN_RED_RADIANT_STYLE}
-                  className="rounded-2xl p-5 space-y-4 h-fit shadow-xl"
-                >
-                  <h2 className="text-base font-extrabold text-white border-b border-white/20 pb-2">
-                    Generate Patient Bill
-                  </h2>
-
-                  <div>
-                    <label className="block text-xs font-bold text-emerald-200 mb-1">
-                      Select Enrolled Patient *
-                    </label>
-                    <select
-                      required
-                      value={selectedPatientIdForBilling}
-                      onChange={(e) => {
-                        const nextId = e.target.value;
-                        setSelectedPatientIdForBilling(nextId);
-                        const found = patients.find((x) => x.id === nextId);
-                        if (found && found.tests?.length) {
-                          setSelectedTests([...found.tests]);
-                          setDiscountAmount(String(found.discount || 0));
-                          setPaidAmount(String(found.paid_amount || 0));
-                        }
-                      }}
-                      className={INPUT_FIELD_CLASS}
-                    >
-                      <option value="">-- Select Patient --</option>
-                      {patients
-                        .filter((p) => !p.is_cancelled)
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.reg_no} — {p.title} {p.patient_name} ({p.visit_date})
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-2 max-h-48 overflow-y-auto">
-                    {selectedTests.length === 0 ? (
-                      <p className="text-xs text-slate-200/80">
-                        Click tests on the left or open Packages to add to bill.
-                      </p>
-                    ) : (
-                      selectedTests.map((st) => (
-                        <div
-                          key={st.id}
-                          className="flex items-center justify-between gap-2 bg-slate-950/90 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPatientType('Walk-In')}
+                          style={
+                            patientType === 'Walk-In'
+                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                              : GREEN_BLACK_RADIANT_STYLE
+                          }
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white transition-transform hover:scale-[1.03]"
                         >
-                          <span className="truncate font-medium text-white flex-1">
-                            {st.name}
-                          </span>
+                          Walk-In Patient
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSelectB2BMode}
+                          style={
+                            planTier === 'pro' && patientType === 'B2B'
+                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                              : planTier === 'pro'
+                              ? GREEN_BLACK_RADIANT_STYLE
+                              : ORANGE_PACKAGE_PILL_STYLE
+                          }
+                          className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white transition-transform hover:scale-[1.03]"
+                        >
+                          {planTier === 'pro' ? 'B2B Partner Sample' : '🔒 B2B (Pro Only)'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isMonthlyQuotaReached && (
+                      <div className="bg-amber-950/70 border border-amber-500/70 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="text-xs font-bold text-amber-200">
+                          Monthly entry limit reached ({monthlyPatientsCount}/{totalMonthlyAllowance}). Buy {platformConfig.credit_pack_entries} extra non-expiring credits for ₹{platformConfig.credit_pack_price} or upgrade to Pro Lab.
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('credits')}
+                            style={ORANGE_PACKAGE_PILL_STYLE}
+                            className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
+                          >
+                            Buy {platformConfig.credit_pack_entries} Credits (₹{platformConfig.credit_pack_price})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('pro')}
+                            style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                            className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
+                          >
+                            Upgrade to Pro
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Visit Date
+                        </label>
+                        <input
+                          type="date"
+                          value={visitDate}
+                          onChange={(e) => setVisitDate(e.target.value)}
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Title (Auto-Selected)
+                        </label>
+                        <select
+                          value={title}
+                          onChange={(e) => {
+                            setTitle(e.target.value);
+                            setTitleManuallyEdited(true);
+                          }}
+                          className={INPUT_FIELD_CLASS}
+                        >
+                          <option>Mr.</option>
+                          <option>Mrs.</option>
+                          <option>Ms.</option>
+                          <option>Master</option>
+                          <option>Baby</option>
+                          <option>Dr.</option>
+                          <option>Mx.</option>
+                        </select>
+                      </div>
+
+                      <div className="md:col-span-2">
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Patient Full Name *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={patientName}
+                          onChange={(e) => setPatientName(e.target.value)}
+                          placeholder="Enter patient name (auto-checks returning patients)"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs font-semibold text-blue-300 mb-1">
+                            Age *
+                          </label>
                           <input
                             type="number"
-                            value={st.price}
-                            onChange={(e) =>
-                              updateSelectedTestPrice(st.id, Number(e.target.value))
-                            }
-                            className="w-20 rounded bg-slate-900 border border-slate-600 px-2 py-1 text-right text-emerald-300 font-bold"
+                            required
+                            min={0}
+                            value={age}
+                            onChange={(e) => setAge(e.target.value)}
+                            placeholder="e.g. 35"
+                            className={INPUT_FIELD_CLASS}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-blue-300 mb-1">
+                            Unit
+                          </label>
+                          <select
+                            value={ageUnit}
+                            onChange={(e) => setAgeUnit(e.target.value)}
+                            className="w-full rounded-lg bg-slate-950 border border-slate-600/90 px-2 py-2 text-sm text-white focus:outline-none focus:border-emerald-400 focus:ring-1 focus:ring-emerald-400/50"
+                          >
+                            <option>Years</option>
+                            <option>Months</option>
+                            <option>Days</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Gender *
+                        </label>
+                        <select
+                          required
+                          value={gender}
+                          onChange={(e) => setGender(e.target.value)}
+                          className={INPUT_FIELD_CLASS}
+                        >
+                          <option value="">-- Select Gender --</option>
+                          <option value="Male">Male</option>
+                          <option value="Female">Female</option>
+                          <option value="Transgender">Transgender</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Mobile / WhatsApp
+                        </label>
+                        <input
+                          type="text"
+                          value={phone}
+                          onChange={(e) => setPhone(e.target.value)}
+                          placeholder="10-digit mobile"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Place / Address
+                        </label>
+                        <input
+                          type="text"
+                          value={address}
+                          onChange={(e) => setAddress(e.target.value)}
+                          placeholder="Village / Town"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+
+                      <div className="md:col-span-2 relative">
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Referring Doctor (Click to Pick from Chart or Type New)
+                        </label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={referringDoctor}
+                            onFocus={() => setShowDoctorChart(true)}
+                            onChange={(e) => {
+                              setReferringDoctor(e.target.value);
+                              setShowDoctorChart(true);
+                            }}
+                            placeholder="Self or Dr. Name"
+                            className={INPUT_FIELD_CLASS}
                           />
                           <button
                             type="button"
-                            onClick={() =>
-                              setSelectedTests(selectedTests.filter((x) => x.id !== st.id))
-                            }
-                            className="text-red-400 font-bold px-1"
+                            onClick={() => setShowDoctorChart((prev) => !prev)}
+                            style={TOP_UTILITY_BLUE_STYLE}
+                            className="px-3 py-2 rounded-lg text-xs font-bold text-white whitespace-nowrap shrink-0"
                           >
-                            ✕
+                            Doctors Chart ({doctorChartOptions.length}) ▾
                           </button>
                         </div>
-                      ))
-                    )}
-                  </div>
 
-                  <div className="border-t border-white/20 pt-3 space-y-2 text-sm">
-                    <div className="flex justify-between">
-                      <span className="text-slate-200">Subtotal:</span>
-                      <span className="font-bold text-white">₹{subtotalAmount.toFixed(2)}</span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-200">Discount (₹):</span>
-                      <input
-                        type="number"
-                        value={discountAmount}
-                        onChange={(e) => setDiscountAmount(e.target.value)}
-                        className="w-28 rounded bg-slate-950 border border-slate-600 px-2.5 py-1 text-right text-white focus:outline-none focus:border-emerald-400"
-                      />
-                    </div>
-
-                    <div className="flex justify-between text-base font-extrabold text-emerald-300 pt-1 border-t border-white/20">
-                      <span>Net Payable:</span>
-                      <span>₹{netPayableAmount.toFixed(2)}</span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-200">Paid Now (₹):</span>
-                      <input
-                        type="number"
-                        value={paidAmount}
-                        onChange={(e) => setPaidAmount(e.target.value)}
-                        className="w-28 rounded bg-slate-950 border border-slate-600 px-2.5 py-1 text-right text-emerald-300 font-bold focus:outline-none focus:border-emerald-400"
-                      />
-                    </div>
-
-                    <div className="flex justify-between font-bold text-amber-300">
-                      <span>Balance Due:</span>
-                      <span>₹{balanceDueAmount.toFixed(2)}</span>
-                    </div>
-
-                    <div className="pt-1">
-                      <label className="block text-xs text-slate-200 mb-1">Payment Mode</label>
-                      <select
-                        value={paymentMode}
-                        onChange={(e) => setPaymentMode(e.target.value as any)}
-                        className="w-full rounded-lg bg-slate-950 border border-slate-600 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
-                      >
-                        <option value="Cash">Cash</option>
-                        <option value="UPI">UPI</option>
-                        <option value="Card">Card</option>
-                        {planTier === 'pro' && <option value="B2B Credit">B2B Credit</option>}
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2 pt-1">
-                    <button
-                      type="submit"
-                      style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
-                      className="w-full py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
-                    >
-                      Save Bill &amp; Proceed
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedTests([]);
-                        setDiscountAmount('0');
-                        setPaidAmount('0');
-                        setSelectedPatientIdForBilling('');
-                        setActiveTab('enrollment');
-                      }}
-                      style={RED_BLACK_RADIANT_BTN_STYLE}
-                      className="w-full py-2 rounded-xl font-extrabold text-xs text-white transition-transform hover:scale-[1.02]"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </form>
-              </div>
-            )}
-
-            {activeTab === 'today' && (
-              <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-4 shadow-xl">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-bold text-white">
-                      Today&apos;s Patient Summary ({todayStr})
-                    </h2>
-                    <p className="text-xs text-slate-400">
-                      Enter results, clear Pending/Credit to Paid, and print or download reports, bills &amp; barcodes.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => generateBarcodeLabels(todaysPatients, labProfile.lab_name, false)}
-                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                      className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white"
-                    >
-                      Print Batch Barcodes
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => generateBarcodeLabels(todaysPatients, labProfile.lab_name, true)}
-                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                      className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white"
-                    >
-                      Download Batch Barcodes
-                    </button>
-                  </div>
-                </div>
-
-                {todaysPatients.length === 0 ? (
-                  <p className="text-sm text-slate-400">No patients registered for today yet.</p>
-                ) : (
-                  <div className="space-y-3">
-                    {todaysPatients.map((p) => {
-                      const isReportMenuOpen = openReportMenuId === p.id;
-                      const isBillMenuOpen = openBillMenuId === p.id;
-                      const isBarcodeTokenMenuOpen = openBarcodeTokenMenuId === p.id;
-                      const isEditDeleteMenuOpen = openEditDeleteMenuId === p.id;
-                      const isPending = p.payment_status !== 'Paid';
-
-                      return (
-                        <div
-                          key={p.id}
-                          className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3"
-                        >
-                          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
-                            <div>
-                              <span className="font-mono text-xs font-bold text-blue-300 mr-2">
-                                {p.reg_no}
-                              </span>
-                              <span className="font-bold text-white text-base">
-                                {p.title} {p.patient_name}
-                              </span>
-                              <span className="text-xs text-slate-400 ml-2">
-                                ({p.age} {p.age_unit}/{p.gender}) • Dr: {p.referring_doctor}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <span className="px-2.5 py-1 rounded-full bg-blue-950 border border-blue-700 text-blue-200 font-bold">
-                                {p.sample_status}
+                        {showDoctorChart && (
+                          <div className="mt-2 rounded-xl border border-blue-600/60 bg-slate-950 p-3 shadow-2xl space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-bold uppercase text-blue-300">
+                                Select Referring Doctor (Self &amp; Saved Doctors)
                               </span>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  if (isPending) handleClearPendingCredit(p);
-                                }}
-                                title={
-                                  isPending
-                                    ? 'Click to Clear Pending / Credit & Mark Paid'
-                                    : 'Paid'
-                                }
-                                className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-transform ${
-                                  isPending
-                                    ? 'bg-amber-950/90 border-amber-400 text-amber-200 hover:scale-[1.03] cursor-pointer'
-                                    : 'bg-slate-900 border-slate-700 text-emerald-300'
-                                }`}
+                                onClick={() => setShowDoctorChart(false)}
+                                className="text-[11px] text-slate-400 hover:text-white"
                               >
-                                Net ₹{p.net_payable} ({p.payment_status})
-                                {isPending ? ' • Mark Paid' : ''}
+                                Close ✕
                               </button>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                              {doctorChartOptions.map((doc) => {
+                                const isActiveDoc =
+                                  referringDoctor.trim().toLowerCase() === doc.toLowerCase();
+                                return (
+                                  <button
+                                    key={doc}
+                                    type="button"
+                                    onClick={() => {
+                                      setReferringDoctor(doc);
+                                      setShowDoctorChart(false);
+                                    }}
+                                    style={
+                                      isActiveDoc
+                                        ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                                        : GREEN_BLACK_RADIANT_STYLE
+                                    }
+                                    className="px-3 py-1 rounded-lg text-xs font-bold text-white transition-transform hover:scale-[1.03]"
+                                  >
+                                    {doc}
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
+                        )}
+                      </div>
 
-                          <div className="text-xs text-slate-300">
-                            <strong>Tests:</strong>{' '}
-                            {p.tests.length > 0
-                              ? p.tests.map((t) => t.name).join(', ')
-                              : 'No tests billed yet'}
-                          </div>
-
-                          <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 pt-1 relative">
-                            <button
-                              type="button"
-                              onClick={() => openResultEntryModal(p)}
-                              style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                              className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                      {patientType === 'B2B' && planTier === 'pro' && (
+                        <div className="md:col-span-2">
+                          <label className="block text-xs font-semibold text-amber-300 mb-1">
+                            Select Registered B2B Partner Lab / Clinic *
+                          </label>
+                          <div className="flex gap-2">
+                            <select
+                              value={selectedB2BId}
+                              onChange={(e) => setSelectedB2BId(e.target.value)}
+                              className="w-full rounded-lg bg-slate-950 border border-amber-500/60 px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
                             >
-                              {p.results_entered ? 'EDIT / VIEW RESULT' : 'ENTER TEST RESULT'}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleWhatsAppShare(p)}
-                              style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                              className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                              <option value="">-- Choose B2B Partner --</option>
+                              {b2bPartners.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.partner_name} ({b.discount_percent}% B2B rate)
+                                </option>
+                              ))}
+                            </select>
+                            <Link
+                              href="/b2b"
+                              style={TOP_UTILITY_BLUE_STYLE}
+                              className="px-3 py-2 rounded-lg text-xs font-bold text-white whitespace-nowrap"
                             >
-                              WHATSAPP SHARE
-                            </button>
-
-                            <div className="relative shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenReportMenuId(isReportMenuOpen ? null : p.id);
-                                  setOpenBillMenuId(null);
-                                  setOpenBarcodeTokenMenuId(null);
-                                  setOpenEditDeleteMenuId(null);
-                                }}
-                                style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                              >
-                                A4 PRINT/DOWNLOAD ▾
-                              </button>
-
-                              {isReportMenuOpen && (
-                                <div className="absolute left-0 mt-1.5 z-30 w-60 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenReportMenuId(null);
-                                      generateA4Report(p, labProfile, {
-                                        withLetterhead: true,
-                                        previousResults: getPreviousPatientResults(p),
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
-                                  >
-                                    Print A4 (With Letterhead)
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenReportMenuId(null);
-                                      generateA4Report(p, labProfile, {
-                                        withLetterhead: false,
-                                        previousResults: getPreviousPatientResults(p),
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
-                                  >
-                                    Print A4 (Without Letterhead)
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenReportMenuId(null);
-                                      generateA4Report(p, labProfile, {
-                                        withLetterhead: true,
-                                        downloadOnly: true,
-                                        previousResults: getPreviousPatientResults(p),
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                  >
-                                    Download A4 PDF (With Letterhead)
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenReportMenuId(null);
-                                      generateA4Report(p, labProfile, {
-                                        withLetterhead: false,
-                                        downloadOnly: true,
-                                        previousResults: getPreviousPatientResults(p),
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                  >
-                                    Download A4 PDF (Without Letterhead)
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="relative shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenBillMenuId(isBillMenuOpen ? null : p.id);
-                                  setOpenReportMenuId(null);
-                                  setOpenBarcodeTokenMenuId(null);
-                                  setOpenEditDeleteMenuId(null);
-                                }}
-                                style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                              >
-                                BILL ▾
-                              </button>
-
-                              {isBillMenuOpen && (
-                                <div className="absolute left-0 mt-1.5 z-30 w-52 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBillMenuId(null);
-                                      generateBillInvoice(p, labProfile, {
-                                        size: 'A4',
-                                        withLetterhead: true,
-                                        downloadOnly: false,
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
-                                  >
-                                    Print A4 Bill
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBillMenuId(null);
-                                      generateBillInvoice(p, labProfile, {
-                                        size: 'A5',
-                                        withLetterhead: true,
-                                        downloadOnly: false,
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
-                                  >
-                                    Print A5 Bill
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBillMenuId(null);
-                                      generateBillInvoice(p, labProfile, {
-                                        size: 'A4',
-                                        withLetterhead: true,
-                                        downloadOnly: true,
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                  >
-                                    Download A4 Bill
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBillMenuId(null);
-                                      generateBillInvoice(p, labProfile, {
-                                        size: 'A5',
-                                        withLetterhead: true,
-                                        downloadOnly: true,
-                                      });
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                  >
-                                    Download A5 Bill
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="relative shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenBarcodeTokenMenuId(isBarcodeTokenMenuOpen ? null : p.id);
-                                  setOpenReportMenuId(null);
-                                  setOpenBillMenuId(null);
-                                  setOpenEditDeleteMenuId(null);
-                                }}
-                                style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                              >
-                                BARCODE / TOKEN ▾
-                              </button>
-
-                              {isBarcodeTokenMenuOpen && (
-                                <div className="absolute left-0 mt-1.5 z-30 w-52 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBarcodeTokenMenuId(null);
-                                      generateBarcodeLabels([p], labProfile.lab_name, false);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
-                                  >
-                                    Print Barcode
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBarcodeTokenMenuId(null);
-                                      generateBarcodeLabels([p], labProfile.lab_name, true);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                  >
-                                    Download Barcode
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBarcodeTokenMenuId(null);
-                                      generateSampleCollectionSlip(p, labProfile.lab_name, false);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
-                                  >
-                                    Print Token Slip
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBarcodeTokenMenuId(null);
-                                      generateSampleCollectionSlip(p, labProfile.lab_name, true);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                  >
-                                    Download Token Slip
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="relative shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenEditDeleteMenuId(isEditDeleteMenuOpen ? null : p.id);
-                                  setOpenReportMenuId(null);
-                                  setOpenBillMenuId(null);
-                                  setOpenBarcodeTokenMenuId(null);
-                                }}
-                                style={RED_BLACK_RADIANT_BTN_STYLE}
-                                className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                              >
-                                EDIT/DELETE ▾
-                              </button>
-
-                              {isEditDeleteMenuOpen && (
-                                <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-950 border border-red-500/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenEditDeleteMenuId(null);
-                                      handleAddMoreTestsForPatient(p);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-red-950/80 hover:bg-red-800"
-                                  >
-                                    + Add More Test
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenEditDeleteMenuId(null);
-                                      openEditPatientModal(p);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-red-950/80 hover:bg-red-800"
-                                  >
-                                    ✎ Edit Patient Details
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenEditDeleteMenuId(null);
-                                      setCancellingPatient(p);
-                                    }}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-red-200 bg-red-900/70 hover:bg-red-700"
-                                  >
-                                    🗑 Delete Patient (With Reason)
-                                  </button>
-                                </div>
-                              )}
-                            </div>
+                              + New B2B
+                            </Link>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
+                      )}
+                    </div>
+
+                    {matchingReturningPatients.length > 0 && (
+                      <div className="bg-blue-950/50 border border-blue-700/60 rounded-xl p-3 space-y-2">
+                        <div className="text-xs font-bold text-blue-200">
+                          Returning Patient Match Found (Click to Autofill):
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {matchingReturningPatients.map((mp) => (
+                            <button
+                              key={mp.id}
+                              type="button"
+                              onClick={() => applyReturningPatient(mp)}
+                              style={GREEN_BLACK_RADIANT_STYLE}
+                              className="px-3 py-1.5 rounded-lg text-xs font-bold text-white"
+                            >
+                              {mp.title} {mp.patient_name} ({mp.phone || mp.reg_no}) — {mp.visit_date}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-800/80">
+                      <button
+                        type="button"
+                        onClick={() => setShowBillCalcModal(true)}
+                        style={SKY_RED_GRADIENT_BTN_STYLE}
+                        className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
+                      >
+                        Bill Calculate
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleResetEnrollmentForm}
+                        style={RED_WHITE_GRADIENT_BTN_STYLE}
+                        className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-slate-950 transition-transform hover:scale-[1.02]"
+                      >
+                        Reset
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={isMonthlyQuotaReached}
+                        style={
+                          isMonthlyQuotaReached
+                            ? ORANGE_PACKAGE_PILL_STYLE
+                            : GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                        }
+                        className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02] disabled:opacity-75"
+                      >
+                        {isMonthlyQuotaReached
+                          ? `Monthly Limit Reached (${totalMonthlyAllowance}/mo)`
+                          : 'Enroll & Proceed to Billing'}
+                      </button>
+                    </div>
+                  </form>
                 )}
-              </div>
-            )}
 
-            {activeTab === 'history' && (
-              <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-4 shadow-xl">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-bold text-white">
-                      Patient Summary Details (Date-Wise Records)
-                    </h2>
-                    <p className="text-xs text-slate-400">
-                      Enter or edit delayed 2–3 day test results, print A4 reports, or share on WhatsApp.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <input
-                      type="date"
-                      value={historyDateFilter}
-                      onChange={(e) => setHistoryDateFilter(e.target.value)}
-                      className="rounded-lg bg-slate-950 border border-slate-600/90 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
-                    />
-                    <input
-                      type="text"
-                      value={historySearch}
-                      onChange={(e) => setHistorySearch(e.target.value)}
-                      placeholder="Search patient, Reg No, phone..."
-                      className="rounded-lg bg-slate-950 border border-slate-600/90 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
-                    />
-                  </div>
-                </div>
+                {activeTab === 'billing' && (
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <div className="lg:col-span-2 bg-slate-900/90 border border-blue-900/50 rounded-2xl p-5 space-y-4">
+                      <div className="flex flex-col sm:flex-row gap-3 items-center justify-between">
+                        <input
+                          type="text"
+                          value={testSearch}
+                          onChange={(e) => setTestSearch(e.target.value)}
+                          placeholder="Search 550+ tests (e.g. CBC, Hb, FBS, LFT, KFT, TSH, Widal, Dengue)..."
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        {showPackageListView && (
+                          <button
+                            type="button"
+                            onClick={() => setShowPackageListView(false)}
+                            style={GREEN_BLACK_RADIANT_STYLE}
+                            className="px-4 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0"
+                          >
+                            ← Back to Tests
+                          </button>
+                        )}
+                      </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-sm border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
-                        <th className="py-2.5 px-3">Date &amp; Reg No</th>
-                        <th className="py-2.5 px-3">Patient</th>
-                        <th className="py-2.5 px-3">Investigations</th>
-                        <th className="py-2.5 px-3">Bill (₹)</th>
-                        <th className="py-2.5 px-3">Edit / View Result</th>
-                        <th className="py-2.5 px-3 text-right">Report / WhatsApp</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800">
-                      {archivedPatients.map((p) => {
-                        const isHistoryMenuOpen = openHistoryReportMenuId === p.id;
-                        return (
-                          <tr key={p.id} className="hover:bg-slate-800/40">
-                            <td className="py-2.5 px-3 text-xs">
-                              <div className="font-bold text-white">{p.visit_date}</div>
-                              <div className="font-mono text-blue-300">{p.reg_no}</div>
-                            </td>
-                            <td className="py-2.5 px-3">
-                              <div className="font-bold text-white">
-                                {p.title} {p.patient_name}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {DEPARTMENTS.filter((d) => d !== 'Packages').map((dept) => (
+                          <button
+                            key={dept}
+                            type="button"
+                            onClick={() => {
+                              setShowPackageListView(false);
+                              setSelectedDept(dept);
+                            }}
+                            style={
+                              !showPackageListView && selectedDept === dept
+                                ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                                : GREEN_BLACK_RADIANT_STYLE
+                            }
+                            className="px-3 py-1 rounded-lg text-xs font-bold text-white"
+                          >
+                            {dept}
+                          </button>
+                        ))}
+
+                        <button
+                          type="button"
+                          onClick={() => setShowPackageListView((prev) => !prev)}
+                          style={ORANGE_PACKAGE_PILL_STYLE}
+                          className="px-4 py-1.5 rounded-xl text-sm font-extrabold text-white transition-transform hover:scale-[1.03]"
+                        >
+                          Packages ({allPackages.length})
+                        </button>
+                      </div>
+
+                      {showPackageListView ? (
+                        <div
+                          style={ORANGE_BLACK_RADIANT_STYLE}
+                          className="rounded-2xl p-4 space-y-3"
+                        >
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-sm font-extrabold text-white uppercase tracking-wide">
+                              Blood Check Packages — Click Any Package to Load Into Bill
+                            </h3>
+                          </div>
+                          <div className="max-h-[430px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3 pr-1">
+                            {allPackages.map((pkg) => (
+                              <button
+                                key={pkg.id}
+                                type="button"
+                                onClick={() => applyMasterPackageAndReturnToBilling(pkg)}
+                                style={{
+                                  background:
+                                    'linear-gradient(135deg, #09090b 0%, #431407 55%, #c2410c 100%)',
+                                  border: '1px solid rgba(253, 186, 116, 0.65)',
+                                }}
+                                className="p-3.5 rounded-xl text-left flex flex-col justify-between gap-2 transition-transform hover:scale-[1.02]"
+                              >
+                                <div>
+                                  <div className="text-sm font-extrabold text-white">{pkg.name}</div>
+                                  <div className="text-xs text-orange-100/85 mt-1">
+                                    {pkg.description}
+                                  </div>
+                                </div>
+                                <div className="pt-2 border-t border-white/15 flex items-center justify-between">
+                                  <span className="line-through text-xs text-orange-200/70">
+                                    ₹{pkg.mrp}
+                                  </span>
+                                  <span className="text-base font-extrabold text-amber-300">
+                                    ₹{pkg.offerPrice}
+                                  </span>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="max-h-[430px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2.5 pr-1">
+                          {filteredCatalogTests.map((t) => {
+                            const isSelected = selectedTests.some((st) => st.id === t.id);
+                            const isFav = favoriteTestIds.includes(t.id);
+                            return (
+                              <div
+                                key={t.id}
+                                className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
+                                  isSelected
+                                    ? 'bg-emerald-950/70 border-emerald-400'
+                                    : 'bg-slate-950/80 border-slate-700/80 hover:border-emerald-700'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleTestInBilling(t)}
+                                  className="text-left flex-1 min-w-0"
+                                >
+                                  <div className="text-xs font-bold text-white truncate">
+                                    {t.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-400">
+                                    {t.code} • {t.department} •{' '}
+                                    <span className="text-emerald-400 font-bold">₹{t.price}</span>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  title="Toggle Favourite"
+                                  onClick={() =>
+                                    setFavoriteTestIds((prev) =>
+                                      prev.includes(t.id)
+                                        ? prev.filter((id) => id !== t.id)
+                                        : [...prev, t.id]
+                                    )
+                                  }
+                                  className="text-xs px-1.5 py-1 rounded text-amber-300 hover:bg-slate-800"
+                                >
+                                  {isFav ? '★' : '☆'}
+                                </button>
                               </div>
-                              <div className="text-xs text-slate-400">
-                                {p.age} {p.age_unit}/{p.gender}
-                              </div>
-                            </td>
-                            <td className="py-2.5 px-3 text-xs text-slate-300">
-                              {p.tests.map((t) => t.name).join(', ') || '—'}
-                            </td>
-                            <td className="py-2.5 px-3 font-bold text-emerald-300">
-                              ₹{Number(p.net_payable || 0).toFixed(0)}
-                            </td>
-                            <td className="py-2.5 px-3">
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <form
+                      onSubmit={handleSaveBill}
+                      style={GREEN_RED_RADIANT_STYLE}
+                      className="rounded-2xl p-5 space-y-4 h-fit shadow-xl"
+                    >
+                      <h2 className="text-base font-extrabold text-white border-b border-white/20 pb-2">
+                        Generate Patient Bill
+                      </h2>
+
+                      <div>
+                        <label className="block text-xs font-bold text-emerald-200 mb-1">
+                          Select Enrolled Patient *
+                        </label>
+                        <select
+                          required
+                          value={selectedPatientIdForBilling}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setSelectedPatientIdForBilling(nextId);
+                            const found = patients.find((x) => x.id === nextId);
+                            if (found && found.tests?.length) {
+                              setSelectedTests([...found.tests]);
+                              setDiscountAmount(String(found.discount || 0));
+                              setPaidAmount(String(found.paid_amount || 0));
+                            }
+                          }}
+                          className={INPUT_FIELD_CLASS}
+                        >
+                          <option value="">-- Select Patient --</option>
+                          {patients
+                            .filter((p) => !p.is_cancelled)
+                            .map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.reg_no} — {p.title} {p.patient_name} ({p.visit_date})
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-2 max-h-48 overflow-y-auto">
+                        {selectedTests.length === 0 ? (
+                          <p className="text-xs text-slate-200/80">
+                            Click tests on the left or open Packages to add to bill.
+                          </p>
+                        ) : (
+                          selectedTests.map((st) => (
+                            <div
+                              key={st.id}
+                              className="flex items-center justify-between gap-2 bg-slate-950/90 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                            >
+                              <span className="truncate font-medium text-white flex-1">
+                                {st.name}
+                              </span>
+                              <input
+                                type="number"
+                                value={st.price}
+                                onChange={(e) =>
+                                  updateSelectedTestPrice(st.id, Number(e.target.value))
+                                }
+                                className="w-20 rounded bg-slate-900 border border-slate-600 px-2 py-1 text-right text-emerald-300 font-bold"
+                              />
                               <button
                                 type="button"
-                                onClick={() => openResultEntryModal(p)}
-                                style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                className="px-2.5 py-1 rounded text-xs font-extrabold text-white whitespace-nowrap"
+                                onClick={() =>
+                                  setSelectedTests(selectedTests.filter((x) => x.id !== st.id))
+                                }
+                                className="text-red-400 font-bold px-1"
                               >
-                                {p.results_entered ? 'EDIT / VIEW RESULT' : 'ENTER RESULT'}
+                                ✕
                               </button>
-                            </td>
-                            <td className="py-2.5 px-3 text-right relative">
-                              <div className="inline-flex gap-1.5 relative">
-                                <div className="relative">
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      <div className="border-t border-white/20 pt-3 space-y-2 text-sm">
+                        <div className="flex justify-between">
+                          <span className="text-slate-200">Subtotal:</span>
+                          <span className="font-bold text-white">₹{subtotalAmount.toFixed(2)}</span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-200">Discount (₹):</span>
+                          <input
+                            type="number"
+                            value={discountAmount}
+                            onChange={(e) => setDiscountAmount(e.target.value)}
+                            className="w-28 rounded bg-slate-950 border border-slate-600 px-2.5 py-1 text-right text-white focus:outline-none focus:border-emerald-400"
+                          />
+                        </div>
+
+                        <div className="flex justify-between text-base font-extrabold text-emerald-300 pt-1 border-t border-white/20">
+                          <span>Net Payable:</span>
+                          <span>₹{netPayableAmount.toFixed(2)}</span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-200">Paid Now (₹):</span>
+                          <input
+                            type="number"
+                            value={paidAmount}
+                            onChange={(e) => setPaidAmount(e.target.value)}
+                            className="w-28 rounded bg-slate-950 border border-slate-600 px-2.5 py-1 text-right text-emerald-300 font-bold focus:outline-none focus:border-emerald-400"
+                          />
+                        </div>
+
+                        <div className="flex justify-between font-bold text-amber-300">
+                          <span>Balance Due:</span>
+                          <span>₹{balanceDueAmount.toFixed(2)}</span>
+                        </div>
+
+                        <div className="pt-1">
+                          <label className="block text-xs text-slate-200 mb-1">Payment Mode</label>
+                          <select
+                            value={paymentMode}
+                            onChange={(e) => setPaymentMode(e.target.value as any)}
+                            className="w-full rounded-lg bg-slate-950 border border-slate-600 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
+                          >
+                            <option value="Cash">Cash</option>
+                            <option value="UPI">UPI</option>
+                            <option value="Card">Card</option>
+                            {planTier === 'pro' && <option value="B2B Credit">B2B Credit</option>}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2 pt-1">
+                        <button
+                          type="submit"
+                          style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                          className="w-full py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
+                        >
+                          Save Bill &amp; Proceed
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTests([]);
+                            setDiscountAmount('0');
+                            setPaidAmount('0');
+                            setSelectedPatientIdForBilling('');
+                            setActiveTab('enrollment');
+                          }}
+                          style={RED_BLACK_RADIANT_BTN_STYLE}
+                          className="w-full py-2 rounded-xl font-extrabold text-xs text-white transition-transform hover:scale-[1.02]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+
+                {activeTab === 'today' && (
+                  <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-4 shadow-xl">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-lg font-bold text-white">
+                          Today&apos;s Patient Summary ({todayStr})
+                        </h2>
+                        <p className="text-xs text-slate-400">
+                          Enter results, clear Pending/Credit to Paid, and print or download reports, bills &amp; barcodes.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => generateBarcodeLabels(todaysPatients, labProfile.lab_name, false)}
+                          style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                          className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white"
+                        >
+                          Print Batch Barcodes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => generateBarcodeLabels(todaysPatients, labProfile.lab_name, true)}
+                          style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                          className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white"
+                        >
+                          Download Batch Barcodes
+                        </button>
+                      </div>
+                    </div>
+
+                    {todaysPatients.length === 0 ? (
+                      <p className="text-sm text-slate-400">No patients registered for today yet.</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {todaysPatients.map((p) => {
+                          const isReportMenuOpen = openReportMenuId === p.id;
+                          const isBillMenuOpen = openBillMenuId === p.id;
+                          const isBarcodeTokenMenuOpen = openBarcodeTokenMenuId === p.id;
+                          const isEditDeleteMenuOpen = openEditDeleteMenuId === p.id;
+                          const isPending = p.payment_status !== 'Paid';
+
+                          return (
+                            <div
+                              key={p.id}
+                              className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3"
+                            >
+                              <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+                                <div>
+                                  <span className="font-mono text-xs font-bold text-blue-300 mr-2">
+                                    {p.reg_no}
+                                  </span>
+                                  <span className="font-bold text-white text-base">
+                                    {p.title} {p.patient_name}
+                                  </span>
+                                  <span className="text-xs text-slate-400 ml-2">
+                                    ({p.age} {p.age_unit}/{p.gender}) • Dr: {p.referring_doctor}
+                                    {p.phone ? ` • Mob: ${p.phone}` : ''}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2 text-xs">
+                                  <span className="px-2.5 py-1 rounded-full bg-blue-950 border border-blue-700 text-blue-200 font-bold">
+                                    {p.sample_status}
+                                  </span>
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setOpenHistoryReportMenuId(isHistoryMenuOpen ? null : p.id)
+                                    onClick={() => {
+                                      if (isPending) handleClearPendingCredit(p);
+                                    }}
+                                    title={
+                                      isPending
+                                        ? 'Click to Clear Pending / Credit & Mark Paid'
+                                        : 'Paid'
                                     }
-                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                    className="px-2.5 py-1 rounded text-xs font-bold text-white"
+                                    className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-transform ${
+                                      isPending
+                                        ? 'bg-amber-950/90 border-amber-400 text-amber-200 hover:scale-[1.03] cursor-pointer'
+                                        : 'bg-slate-900 border-slate-700 text-emerald-300'
+                                    }`}
                                   >
-                                    A4 Report ▾
+                                    Net ₹{p.net_payable} ({p.payment_status})
+                                    {isPending ? ' • Mark Paid' : ''}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="text-xs text-slate-300">
+                                <strong>Tests:</strong>{' '}
+                                {p.tests.length > 0
+                                  ? p.tests.map((t) => t.name).join(', ')
+                                  : 'No tests billed yet'}
+                              </div>
+
+                              <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 pt-1 relative">
+                                <button
+                                  type="button"
+                                  onClick={() => openResultEntryModal(p)}
+                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                >
+                                  {p.results_entered ? 'EDIT / VIEW RESULT' : 'ENTER TEST RESULT'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleWhatsAppShare(p)}
+                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                >
+                                  WHATSAPP SHARE
+                                </button>
+
+                                <div className="relative shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenReportMenuId(isReportMenuOpen ? null : p.id);
+                                      setOpenBillMenuId(null);
+                                      setOpenBarcodeTokenMenuId(null);
+                                      setOpenEditDeleteMenuId(null);
+                                    }}
+                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+                                  >
+                                    A4 PRINT/DOWNLOAD ▾
                                   </button>
 
-                                  {isHistoryMenuOpen && (
-                                    <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-900 border border-blue-400/60 rounded-xl p-2 space-y-1.5 shadow-2xl text-left">
+                                  {isReportMenuOpen && (
+                                    <div className="absolute left-0 mt-1.5 z-30 w-60 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setOpenHistoryReportMenuId(null);
+                                          setOpenReportMenuId(null);
                                           generateA4Report(p, labProfile, {
                                             withLetterhead: true,
                                             previousResults: getPreviousPatientResults(p),
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/70 hover:bg-blue-700"
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
                                       >
                                         Print A4 (With Letterhead)
                                       </button>
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setOpenHistoryReportMenuId(null);
+                                          setOpenReportMenuId(null);
                                           generateA4Report(p, labProfile, {
                                             withLetterhead: false,
                                             previousResults: getPreviousPatientResults(p),
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/70 hover:bg-indigo-700"
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
                                       >
                                         Print A4 (Without Letterhead)
                                       </button>
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setOpenHistoryReportMenuId(null);
+                                          setOpenReportMenuId(null);
                                           generateA4Report(p, labProfile, {
                                             withLetterhead: true,
                                             downloadOnly: true,
@@ -3312,7 +3092,7 @@ export default function ClientLabPortal() {
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setOpenHistoryReportMenuId(null);
+                                          setOpenReportMenuId(null);
                                           generateA4Report(p, labProfile, {
                                             withLetterhead: false,
                                             downloadOnly: true,
@@ -3327,569 +3107,1069 @@ export default function ClientLabPortal() {
                                   )}
                                 </div>
 
-                                <button
-                                  type="button"
-                                  onClick={() => handleWhatsAppShare(p)}
-                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                  className="px-2.5 py-1 rounded text-xs font-bold text-white"
-                                >
-                                  WhatsApp
-                                </button>
+                                <div className="relative shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenBillMenuId(isBillMenuOpen ? null : p.id);
+                                      setOpenReportMenuId(null);
+                                      setOpenBarcodeTokenMenuId(null);
+                                      setOpenEditDeleteMenuId(null);
+                                    }}
+                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+                                  >
+                                    BILL ▾
+                                  </button>
+
+                                  {isBillMenuOpen && (
+                                    <div className="absolute left-0 mt-1.5 z-30 w-52 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBillMenuId(null);
+                                          generateBillInvoice(p, labProfile, {
+                                            size: 'A4',
+                                            withLetterhead: true,
+                                            downloadOnly: false,
+                                          });
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                      >
+                                        Print A4 Bill
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBillMenuId(null);
+                                          generateBillInvoice(p, labProfile, {
+                                            size: 'A5',
+                                            withLetterhead: true,
+                                            downloadOnly: false,
+                                          });
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                      >
+                                        Print A5 Bill
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBillMenuId(null);
+                                          generateBillInvoice(p, labProfile, {
+                                            size: 'A4',
+                                            withLetterhead: true,
+                                            downloadOnly: true,
+                                          });
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                      >
+                                        Download A4 Bill
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBillMenuId(null);
+                                          generateBillInvoice(p, labProfile, {
+                                            size: 'A5',
+                                            withLetterhead: true,
+                                            downloadOnly: true,
+                                          });
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                      >
+                                        Download A5 Bill
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="relative shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenBarcodeTokenMenuId(isBarcodeTokenMenuOpen ? null : p.id);
+                                      setOpenReportMenuId(null);
+                                      setOpenBillMenuId(null);
+                                      setOpenEditDeleteMenuId(null);
+                                    }}
+                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+                                  >
+                                    BARCODE / TOKEN ▾
+                                  </button>
+
+                                  {isBarcodeTokenMenuOpen && (
+                                    <div className="absolute left-0 mt-1.5 z-30 w-52 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBarcodeTokenMenuId(null);
+                                          generateBarcodeLabels([p], labProfile.lab_name, false);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                      >
+                                        Print Barcode
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBarcodeTokenMenuId(null);
+                                          generateBarcodeLabels([p], labProfile.lab_name, true);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                      >
+                                        Download Barcode
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBarcodeTokenMenuId(null);
+                                          generateSampleCollectionSlip(p, labProfile.lab_name, false);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
+                                      >
+                                        Print Token Slip
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenBarcodeTokenMenuId(null);
+                                          generateSampleCollectionSlip(p, labProfile.lab_name, true);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                      >
+                                        Download Token Slip
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="relative shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenEditDeleteMenuId(isEditDeleteMenuOpen ? null : p.id);
+                                      setOpenReportMenuId(null);
+                                      setOpenBillMenuId(null);
+                                      setOpenBarcodeTokenMenuId(null);
+                                    }}
+                                    style={RED_BLACK_RADIANT_BTN_STYLE}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+                                  >
+                                    EDIT/DELETE ▾
+                                  </button>
+
+                                  {isEditDeleteMenuOpen && (
+                                    <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-950 border border-red-500/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenEditDeleteMenuId(null);
+                                          handleAddMoreTestsForPatient(p);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-red-950/80 hover:bg-red-800"
+                                      >
+                                        + Add More Test
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenEditDeleteMenuId(null);
+                                          openEditPatientModal(p);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-red-950/80 hover:bg-red-800"
+                                      >
+                                        ✎ Edit Patient Details
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenEditDeleteMenuId(null);
+                                          setCancellingPatient(p);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-red-200 bg-red-900/70 hover:bg-red-700"
+                                      >
+                                        🗑 Delete Patient (With Reason)
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
                               </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            {activeTab === 'referral_income' && (
-              <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-                  <div>
-                    <h2 className="text-lg font-bold text-white">
-                      Doctor Referral &amp; Monthly Income
-                    </h2>
-                    <p className="text-xs text-slate-400">
-                      Switch between Doctor Referrals (including Self) and Monthly Lab Income.
-                    </p>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setReferralSubView('referrals')}
-                      style={
-                        referralSubView === 'referrals'
-                          ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                          : GREEN_BLACK_RADIANT_STYLE
-                      }
-                      className="px-4 py-2 rounded-xl text-xs font-bold text-white"
-                    >
-                      Doctor Referral
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setReferralSubView('income')}
-                      style={
-                        referralSubView === 'income'
-                          ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                          : GREEN_BLACK_RADIANT_STYLE
-                      }
-                      className="px-4 py-2 rounded-xl text-xs font-bold text-white"
-                    >
-                      Monthly Income
-                    </button>
-                  </div>
-                </div>
-
-                {referralSubView === 'referrals' ? (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
-                          <th className="py-2.5 px-3">Month</th>
-                          <th className="py-2.5 px-3">Referring Doctor</th>
-                          <th className="py-2.5 px-3">Patients</th>
-                          <th className="py-2.5 px-3">Referred Bill Total</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800">
-                        {referralRows.length === 0 ? (
-                          <tr>
-                            <td colSpan={4} className="py-4 px-3 text-slate-400 text-xs">
-                              No patient entries recorded yet.
-                            </td>
-                          </tr>
-                        ) : (
-                          referralRows.map((row) => (
-                            <tr
-                              key={`${row.monthKey}-${row.doctorName}`}
-                              className="hover:bg-slate-800/40"
-                            >
-                              <td className="py-2.5 px-3 font-mono text-xs text-blue-300">
-                                {row.monthKey}
-                              </td>
-                              <td className="py-2.5 px-3 font-bold text-white">
-                                {row.doctorName}
-                              </td>
-                              <td className="py-2.5 px-3">{row.patientCount}</td>
-                              <td className="py-2.5 px-3 text-emerald-300 font-semibold">
-                                ₹{row.totalBillAmount.toFixed(2)}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          exportPatientsToCsv(
-                            patients,
-                            `DRN_Lab_Report_${getTodayIso()}.csv`
-                          )
-                        }
-                        style={GREEN_BLACK_RADIANT_STYLE}
-                        className="px-3.5 py-2 rounded-xl text-xs font-bold text-white"
-                      >
-                        Download CSV Backup
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const blob = new Blob(
-                            [JSON.stringify({ labProfile, patients, b2bPartners }, null, 2)],
-                            { type: 'application/json' }
+                            </div>
                           );
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = `DRN_Full_Backup_${getTodayIso()}.json`;
-                          a.click();
-                          URL.revokeObjectURL(url);
-                        }}
-                        style={GREEN_BLACK_RADIANT_STYLE}
-                        className="px-3.5 py-2 rounded-xl text-xs font-bold text-white"
-                      >
-                        Download Full Backup (.JSON)
-                      </button>
-                    </div>
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm border-collapse">
-                        <thead>
-                          <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
-                            <th className="py-2.5 px-3">Month</th>
-                            <th className="py-2.5 px-3">Patients</th>
-                            <th className="py-2.5 px-3">Billed Total</th>
-                            <th className="py-2.5 px-3">Collected</th>
-                            <th className="py-2.5 px-3">Pending Due</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800">
-                          {monthlyIncomeSummary.length === 0 ? (
-                            <tr>
-                              <td colSpan={5} className="py-4 px-3 text-slate-400 text-xs">
-                                No monthly income records yet.
-                              </td>
-                            </tr>
-                          ) : (
-                            monthlyIncomeSummary.map((m) => (
-                              <tr key={m.month} className="hover:bg-slate-800/40">
-                                <td className="py-2.5 px-3 font-mono font-bold text-blue-300">
-                                  {m.month}
-                                </td>
-                                <td className="py-2.5 px-3">{m.patientsCount}</td>
-                                <td className="py-2.5 px-3 font-bold text-white">
-                                  ₹{m.billedTotal.toFixed(2)}
-                                </td>
-                                <td className="py-2.5 px-3 font-bold text-emerald-400">
-                                  ₹{m.collectedTotal.toFixed(2)}
-                                </td>
-                                <td className="py-2.5 px-3 font-bold text-amber-400">
-                                  ₹{m.dueTotal.toFixed(2)}
-                                </td>
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
-            )}
 
-            {activeTab === 'settings' && (
-              <form
-                onSubmit={handleSaveLabBrandingSettings}
-                className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-6 shadow-xl"
-              >
-                <h2 className="text-lg font-bold text-white border-b border-slate-800 pb-2">
-                  Letterhead Branding, ISO / Certificate Logo, Timings &amp; Signatures
-                </h2>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-blue-300 mb-1">
-                        Lab Name on Letterhead (Big Letters)
-                      </label>
-                      <input
-                        type="text"
-                        value={labProfile.print_lab_name || ''}
-                        onChange={(e) =>
-                          setLabProfile({ ...labProfile, print_lab_name: e.target.value })
-                        }
-                        className={INPUT_FIELD_CLASS}
-                      />
+                {activeTab === 'history' && (
+                  <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-4 shadow-xl">
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-lg font-bold text-white">
+                          Entire Patient Details Summary ({archivedPatients.length} Records)
+                        </h2>
+                        <p className="text-xs text-slate-400">
+                          Complete patient profile, contact, doctor/B2B, billing, payment status &amp; full parameter results.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="date"
+                          value={historyDateFilter}
+                          onChange={(e) => setHistoryDateFilter(e.target.value)}
+                          className="rounded-lg bg-slate-950 border border-slate-600/90 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
+                        />
+                        {historyDateFilter && (
+                          <button
+                            type="button"
+                            onClick={() => setHistoryDateFilter('')}
+                            className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-bold text-slate-300"
+                          >
+                            All Dates
+                          </button>
+                        )}
+                        <input
+                          type="text"
+                          value={historySearch}
+                          onChange={(e) => setHistorySearch(e.target.value)}
+                          placeholder="Search patient, Reg No, phone..."
+                          className="rounded-lg bg-slate-950 border border-slate-600/90 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
+                        />
+                      </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] font-semibold text-blue-300 mb-1">
-                          Lab Name Font Style (Letterhead)
-                        </label>
-                        <select
-                          value={labProfile.lab_name_font || 'Arial, Helvetica, sans-serif'}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, lab_name_font: e.target.value })
-                          }
-                          className={INPUT_FIELD_CLASS}
-                        >
-                          {LAB_NAME_FONT_OPTIONS.map((f) => (
-                            <option key={f.value} value={f.value}>
-                              {f.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                    {archivedPatients.length === 0 ? (
+                      <p className="text-sm text-slate-400">No patient records found.</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {archivedPatients.map((p) => {
+                          const isHistoryMenuOpen = openHistoryReportMenuId === p.id;
+                          const isExpanded = expandedSummaryPatientId === p.id;
+                          return (
+                            <div
+                              key={p.id}
+                              className="bg-slate-950/95 border border-slate-800 rounded-xl p-4 space-y-3"
+                            >
+                              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-xs font-bold text-blue-300 bg-blue-950/70 border border-blue-800 px-2 py-0.5 rounded">
+                                      {p.reg_no}
+                                    </span>
+                                    <span className="text-xs font-semibold text-slate-400">
+                                      {p.visit_date}
+                                    </span>
+                                    <span className="font-extrabold text-white text-base">
+                                      {p.title} {p.patient_name}
+                                    </span>
+                                    <span className="text-xs text-slate-300">
+                                      ({p.age} {p.age_unit} / {p.gender})
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-sky-300">
+                                      {p.patient_type}
+                                      {p.b2b_partner_name ? ` • ${p.b2b_partner_name}` : ''}
+                                    </span>
+                                  </div>
+                                  <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                                    <span>
+                                      <strong className="text-slate-300">Mobile:</strong>{' '}
+                                      {p.phone || '—'}
+                                    </span>
+                                    <span>
+                                      <strong className="text-slate-300">Address:</strong>{' '}
+                                      {p.address || '—'}
+                                    </span>
+                                    <span>
+                                      <strong className="text-slate-300">Ref. Doctor:</strong>{' '}
+                                      {p.referring_doctor || 'Self'}
+                                    </span>
+                                    <span>
+                                      <strong className="text-slate-300">Sample Status:</strong>{' '}
+                                      <span className="text-blue-300 font-semibold">
+                                        {p.sample_status}
+                                      </span>
+                                    </span>
+                                  </div>
+                                </div>
 
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <div className="text-xs bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5">
+                                    <span className="text-slate-400">Net:</span>{' '}
+                                    <strong className="text-white">
+                                      ₹{Number(p.net_payable || 0).toFixed(0)}
+                                    </strong>{' '}
+                                    • <span className="text-slate-400">Paid:</span>{' '}
+                                    <strong className="text-emerald-400">
+                                      ₹{Number(p.paid_amount || 0).toFixed(0)}
+                                    </strong>{' '}
+                                    • <span className="text-slate-400">Due:</span>{' '}
+                                    <strong className="text-amber-300">
+                                      ₹{Number(p.balance_due || 0).toFixed(0)}
+                                    </strong>{' '}
+                                    <span className="text-slate-400">
+                                      ({p.payment_mode} • {p.payment_status})
+                                    </span>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedSummaryPatientId(isExpanded ? null : p.id)
+                                    }
+                                    style={GREEN_BLACK_RADIANT_STYLE}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white"
+                                  >
+                                    {isExpanded
+                                      ? 'Hide Full Summary ▲'
+                                      : 'View Full Summary ▼'}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => openResultEntryModal(p)}
+                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                    className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
+                                  >
+                                    {p.results_entered ? 'EDIT / VIEW RESULT' : 'ENTER RESULT'}
+                                  </button>
+
+                                  <div className="relative">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setOpenHistoryReportMenuId(isHistoryMenuOpen ? null : p.id)
+                                      }
+                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-white"
+                                    >
+                                      A4 Report ▾
+                                    </button>
+
+                                    {isHistoryMenuOpen && (
+                                      <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-900 border border-blue-400/60 rounded-xl p-2 space-y-1.5 shadow-2xl text-left">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenHistoryReportMenuId(null);
+                                            generateA4Report(p, labProfile, {
+                                              withLetterhead: true,
+                                              previousResults: getPreviousPatientResults(p),
+                                            });
+                                          }}
+                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/70 hover:bg-blue-700"
+                                        >
+                                          Print A4 (With Letterhead)
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenHistoryReportMenuId(null);
+                                            generateA4Report(p, labProfile, {
+                                              withLetterhead: false,
+                                              previousResults: getPreviousPatientResults(p),
+                                            });
+                                          }}
+                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/70 hover:bg-indigo-700"
+                                        >
+                                          Print A4 (Without Letterhead)
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenHistoryReportMenuId(null);
+                                            generateA4Report(p, labProfile, {
+                                              withLetterhead: true,
+                                              downloadOnly: true,
+                                              previousResults: getPreviousPatientResults(p),
+                                            });
+                                          }}
+                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        >
+                                          Download A4 PDF (With Letterhead)
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenHistoryReportMenuId(null);
+                                            generateA4Report(p, labProfile, {
+                                              withLetterhead: false,
+                                              downloadOnly: true,
+                                              previousResults: getPreviousPatientResults(p),
+                                            });
+                                          }}
+                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        >
+                                          Download A4 PDF (Without Letterhead)
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleWhatsAppShare(p)}
+                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                    className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-white"
+                                  >
+                                    WhatsApp
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="text-xs text-slate-300">
+                                <strong>Investigations ({p.tests.length}):</strong>{' '}
+                                {p.tests.map((t) => `${t.name} (₹${t.price})`).join(', ') || '—'}
+                              </div>
+
+                              {isExpanded && (
+                                <div className="mt-2 rounded-xl border border-slate-700 bg-slate-900/95 p-4 space-y-3">
+                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs border-b border-slate-800 pb-3">
+                                    <div>
+                                      <span className="text-slate-400 block">Subtotal / Discount</span>
+                                      <strong className="text-white">
+                                        ₹{Number(p.subtotal || 0).toFixed(2)} / -₹
+                                        {Number(p.discount || 0).toFixed(2)}
+                                      </strong>
+                                    </div>
+                                    <div>
+                                      <span className="text-slate-400 block">Net / Paid / Due</span>
+                                      <strong className="text-emerald-300">
+                                        ₹{Number(p.net_payable || 0).toFixed(2)} / ₹
+                                        {Number(p.paid_amount || 0).toFixed(2)} / ₹
+                                        {Number(p.balance_due || 0).toFixed(2)}
+                                      </strong>
+                                    </div>
+                                    <div>
+                                      <span className="text-slate-400 block">Sample Collected</span>
+                                      <strong className="text-slate-200">
+                                        {p.sample_collected_at
+                                          ? new Date(p.sample_collected_at).toLocaleString()
+                                          : p.visit_date}
+                                      </strong>
+                                    </div>
+                                    <div>
+                                      <span className="text-slate-400 block">Report Generated</span>
+                                      <strong className="text-slate-200">
+                                        {p.report_generated_at
+                                          ? new Date(p.report_generated_at).toLocaleString()
+                                          : 'Pending'}
+                                      </strong>
+                                    </div>
+                                  </div>
+
+                                  <div className="space-y-2">
+                                    <div className="text-xs font-bold uppercase text-blue-300">
+                                      Complete Parameter &amp; Result Summary
+                                    </div>
+                                    {p.tests.length === 0 ? (
+                                      <p className="text-xs text-slate-400">
+                                        No tests billed for this patient yet.
+                                      </p>
+                                    ) : (
+                                      p.tests.map((test) => (
+                                        <div
+                                          key={test.id}
+                                          className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1.5"
+                                        >
+                                          <div className="text-xs font-bold text-emerald-300">
+                                            {test.name} ({test.department} • {test.sampleType})
+                                          </div>
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                                            {test.parameters.map((param) => {
+                                              const val = p.results?.[param.id] ?? '';
+                                              const flag = evaluateParameterFlag(
+                                                val,
+                                                param,
+                                                p.gender,
+                                                Number(p.age) || undefined
+                                              );
+                                              const isAbn = Boolean(val) && flag !== 'N';
+                                              return (
+                                                <div
+                                                  key={param.id}
+                                                  className={`rounded px-2.5 py-1.5 border flex items-center justify-between gap-2 ${
+                                                    isAbn
+                                                      ? 'bg-red-950/60 border-red-500/60 text-white'
+                                                      : 'bg-slate-900 border-slate-800 text-slate-200'
+                                                  }`}
+                                                >
+                                                  <span className="truncate">{param.name}:</span>
+                                                  <span className="font-bold shrink-0">
+                                                    {val || 'Pending'} {param.unit}
+                                                    {isAbn && (
+                                                      <span className="ml-1.5 text-red-400 font-black">
+                                                        [{flag}]
+                                                      </span>
+                                                    )}
+                                                  </span>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        </div>
+                                      ))
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTab === 'referral_income' && (
+                  <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
                       <div>
-                        <label className="block text-[11px] font-semibold text-blue-300 mb-1">
-                          Lab Name Color (Letterhead)
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="color"
-                            value={labProfile.lab_name_color || '#1e3a8a'}
-                            onChange={(e) =>
-                              setLabProfile({ ...labProfile, lab_name_color: e.target.value })
+                        <h2 className="text-lg font-bold text-white">
+                          Doctor Referral &amp; Monthly Income
+                        </h2>
+                        <p className="text-xs text-slate-400">
+                          Switch between Doctor Referrals (including Self) and Monthly Lab Income.
+                        </p>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setReferralSubView('referrals')}
+                          style={
+                            referralSubView === 'referrals'
+                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                              : GREEN_BLACK_RADIANT_STYLE
+                          }
+                          className="px-4 py-2 rounded-xl text-xs font-bold text-white"
+                        >
+                          Doctor Referral
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReferralSubView('income')}
+                          style={
+                            referralSubView === 'income'
+                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                              : GREEN_BLACK_RADIANT_STYLE
+                          }
+                          className="px-4 py-2 rounded-xl text-xs font-bold text-white"
+                        >
+                          Monthly Income
+                        </button>
+                      </div>
+                    </div>
+
+                    {referralSubView === 'referrals' ? (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-sm border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
+                              <th className="py-2.5 px-3">Month</th>
+                              <th className="py-2.5 px-3">Referring Doctor</th>
+                              <th className="py-2.5 px-3">Patients</th>
+                              <th className="py-2.5 px-3">Referred Bill Total</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800">
+                            {referralRows.length === 0 ? (
+                              <tr>
+                                <td colSpan={4} className="py-4 px-3 text-slate-400 text-xs">
+                                  No patient entries recorded yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              referralRows.map((row) => (
+                                <tr
+                                  key={`${row.monthKey}-${row.doctorName}`}
+                                  className="hover:bg-slate-800/40"
+                                >
+                                  <td className="py-2.5 px-3 font-mono text-xs text-blue-300">
+                                    {row.monthKey}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-bold text-white">
+                                    {row.doctorName}
+                                  </td>
+                                  <td className="py-2.5 px-3">{row.patientCount}</td>
+                                  <td className="py-2.5 px-3 text-emerald-300 font-semibold">
+                                    ₹{row.totalBillAmount.toFixed(2)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              exportPatientsToCsv(
+                                patients,
+                                `DRN_Lab_Report_${getTodayIso()}.csv`
+                              )
                             }
-                            className="h-9 w-12 rounded border border-slate-600 bg-slate-950 cursor-pointer"
-                          />
-                          <select
-                            value={labProfile.lab_name_color || '#1e3a8a'}
-                            onChange={(e) =>
-                              setLabProfile({ ...labProfile, lab_name_color: e.target.value })
-                            }
-                            className={INPUT_FIELD_CLASS}
+                            style={GREEN_BLACK_RADIANT_STYLE}
+                            className="px-3.5 py-2 rounded-xl text-xs font-bold text-white"
                           >
-                            {LAB_NAME_COLOR_PRESETS.map((c) => (
-                              <option key={c.hex} value={c.hex}>
-                                {c.label}
-                              </option>
-                            ))}
-                          </select>
+                            Download CSV Backup
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const blob = new Blob(
+                                [JSON.stringify({ labProfile, patients, b2bPartners }, null, 2)],
+                                { type: 'application/json' }
+                              );
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = `DRN_Full_Backup_${getTodayIso()}.json`;
+                              a.click();
+                              URL.revokeObjectURL(url);
+                            }}
+                            style={GREEN_BLACK_RADIANT_STYLE}
+                            className="px-3.5 py-2 rounded-xl text-xs font-bold text-white"
+                          >
+                            Download Full Backup (.JSON)
+                          </button>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-sm border-collapse">
+                            <thead>
+                              <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
+                                <th className="py-2.5 px-3">Month</th>
+                                <th className="py-2.5 px-3">Patients</th>
+                                <th className="py-2.5 px-3">Billed Total</th>
+                                <th className="py-2.5 px-3">Collected</th>
+                                <th className="py-2.5 px-3">Pending Due</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800">
+                              {monthlyIncomeSummary.length === 0 ? (
+                                <tr>
+                                  <td colSpan={5} className="py-4 px-3 text-slate-400 text-xs">
+                                    No monthly income records yet.
+                                  </td>
+                                </tr>
+                              ) : (
+                                monthlyIncomeSummary.map((m) => (
+                                  <tr key={m.month} className="hover:bg-slate-800/40">
+                                    <td className="py-2.5 px-3 font-mono font-bold text-blue-300">
+                                      {m.month}
+                                    </td>
+                                    <td className="py-2.5 px-3">{m.patientsCount}</td>
+                                    <td className="py-2.5 px-3 font-bold text-white">
+                                      ₹{m.billedTotal.toFixed(2)}
+                                    </td>
+                                    <td className="py-2.5 px-3 font-bold text-emerald-400">
+                                      ₹{m.collectedTotal.toFixed(2)}
+                                    </td>
+                                    <td className="py-2.5 px-3 font-bold text-amber-400">
+                                      ₹{m.dueTotal.toFixed(2)}
+                                    </td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
                         </div>
                       </div>
-                    </div>
-
-                    <div className="rounded-xl bg-white p-3 border border-slate-300">
-                      <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">
-                        Letterhead Lab Name Live Preview:
-                      </div>
-                      <div
-                        style={{
-                          fontFamily: labProfile.lab_name_font || 'Arial, Helvetica, sans-serif',
-                          color: labProfile.lab_name_color || '#1e3a8a',
-                        }}
-                        className="text-lg font-black tracking-wide uppercase"
-                      >
-                        {labProfile.print_lab_name || labProfile.lab_name}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Lab Address (Shown Under Lab Name)
-                    </label>
-                    <input
-                      type="text"
-                      value={labProfile.address || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, address: e.target.value })
-                      }
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
-                  <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-blue-300">
-                        Lab Logo (Left of Lab Name)
-                      </span>
-                      {labProfile.logo_url && (
-                        <button
-                          type="button"
-                          onClick={() => setLabProfile({ ...labProfile, logo_url: '' })}
-                          className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
-                        >
-                          Delete Logo
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => handleImageUpload(e, 'logo_url', false)}
-                      className="w-full text-xs text-slate-300"
-                    />
-                    {labProfile.logo_url && (
-                      <img
-                        src={labProfile.logo_url}
-                        alt="Lab Logo Preview"
-                        className="h-14 object-contain rounded p-1"
-                      />
                     )}
                   </div>
+                )}
 
-                  <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-amber-300">
-                        ISO / Certificate Logo (Front of Lab Name)
-                      </span>
-                      {labProfile.iso_logo_url && (
-                        <button
-                          type="button"
-                          onClick={() => setLabProfile({ ...labProfile, iso_logo_url: '' })}
-                          className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
-                        >
-                          Delete ISO Logo
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => handleImageUpload(e, 'iso_logo_url', false)}
-                      className="w-full text-xs text-slate-300"
-                    />
-                    {labProfile.iso_logo_url && (
-                      <img
-                        src={labProfile.iso_logo_url}
-                        alt="ISO Logo Preview"
-                        className="h-14 object-contain rounded p-1"
-                      />
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Mobile No. (Bottom Letterhead Bar)
-                    </label>
-                    <input
-                      type="text"
-                      value={labProfile.phone || ''}
-                      onChange={(e) => setLabProfile({ ...labProfile, phone: e.target.value })}
-                      placeholder="e.g. 9845980908"
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Mon – Sat Opening &amp; Closing Time
-                    </label>
-                    <input
-                      type="text"
-                      value={labProfile.timings_mon_sat || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, timings_mon_sat: e.target.value })
-                      }
-                      placeholder="e.g. 7:30 AM – 8:30 PM"
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-blue-300 mb-1">
-                      Sunday Opening &amp; Closing Time
-                    </label>
-                    <input
-                      type="text"
-                      value={labProfile.timings_sunday || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, timings_sunday: e.target.value })
-                      }
-                      placeholder="e.g. 8:00 AM – 1:00 PM"
-                      className={INPUT_FIELD_CLASS}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
-                  <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-blue-300">Lab Technologist</span>
-                      {labProfile.tech_signature_url && (
-                        <button
-                          type="button"
-                          onClick={() => setLabProfile({ ...labProfile, tech_signature_url: '' })}
-                          className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                        >
-                          Delete Signature
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Technologist Name & Qualification"
-                      value={labProfile.tech_name || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, tech_name: e.target.value })
-                      }
-                      className={INPUT_FIELD_CLASS}
-                    />
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => handleImageUpload(e, 'tech_signature_url', true)}
-                      className="text-xs text-slate-300"
-                    />
-                    {labProfile.tech_signature_url && (
-                      <img
-                        src={labProfile.tech_signature_url}
-                        alt="Tech Signature"
-                        className="h-10 object-contain bg-slate-900 rounded p-1"
-                      />
-                    )}
-                  </div>
-
-                  <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-blue-300">
-                        Consultant Pathologist
-                      </span>
-                      {labProfile.pathologist_signature_url && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLabProfile({ ...labProfile, pathologist_signature_url: '' })
-                          }
-                          className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                        >
-                          Delete Signature
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Pathologist Name (e.g. Dr. ... MD Pathology)"
-                      value={labProfile.pathologist_name || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, pathologist_name: e.target.value })
-                      }
-                      className={INPUT_FIELD_CLASS}
-                    />
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => handleImageUpload(e, 'pathologist_signature_url', true)}
-                      className="text-xs text-slate-300"
-                    />
-                    {labProfile.pathologist_signature_url && (
-                      <img
-                        src={labProfile.pathologist_signature_url}
-                        alt="Pathologist Signature"
-                        className="h-10 object-contain bg-slate-900 rounded p-1"
-                      />
-                    )}
-                  </div>
-
-                  <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-blue-300">
-                        Microbiologist (Optional)
-                      </span>
-                      {labProfile.microbiologist_signature_url && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLabProfile({ ...labProfile, microbiologist_signature_url: '' })
-                          }
-                          className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                        >
-                          Delete Signature
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Microbiologist Name"
-                      value={labProfile.microbiologist_name || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, microbiologist_name: e.target.value })
-                      }
-                      className={INPUT_FIELD_CLASS}
-                    />
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => handleImageUpload(e, 'microbiologist_signature_url', true)}
-                      className="text-xs text-slate-300"
-                    />
-                    {labProfile.microbiologist_signature_url && (
-                      <img
-                        src={labProfile.microbiologist_signature_url}
-                        alt="Microbiologist Signature"
-                        className="h-10 object-contain bg-slate-900 rounded p-1"
-                      />
-                    )}
-                  </div>
-
-                  <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-blue-300">
-                        Biochemist (Optional)
-                      </span>
-                      {labProfile.biochemist_signature_url && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLabProfile({ ...labProfile, biochemist_signature_url: '' })
-                          }
-                          className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                        >
-                          Delete Signature
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Biochemist Name"
-                      value={labProfile.biochemist_name || ''}
-                      onChange={(e) =>
-                        setLabProfile({ ...labProfile, biochemist_name: e.target.value })
-                      }
-                      className={INPUT_FIELD_CLASS}
-                    />
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => handleImageUpload(e, 'biochemist_signature_url', true)}
-                      className="text-xs text-slate-300"
-                    />
-                    {labProfile.biochemist_signature_url && (
-                      <img
-                        src={labProfile.biochemist_signature_url}
-                        alt="Biochemist Signature"
-                        className="h-10 object-contain bg-slate-900 rounded p-1"
-                      />
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
-                    className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
+                {activeTab === 'settings' && (
+                  <form
+                    onSubmit={handleSaveLabBrandingSettings}
+                    className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-6 shadow-xl"
                   >
-                    Save Branding &amp; Signatures
-                  </button>
-                </div>
-              </form>
+                    <h2 className="text-lg font-bold text-white border-b border-slate-800 pb-2">
+                      Letterhead Branding, ISO / Certificate Logo, Timings &amp; Signatures
+                    </h2>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-blue-300 mb-1">
+                            Lab Name on Letterhead (Big Letters)
+                          </label>
+                          <input
+                            type="text"
+                            value={labProfile.print_lab_name || ''}
+                            onChange={(e) =>
+                              setLabProfile({ ...labProfile, print_lab_name: e.target.value })
+                            }
+                            className={INPUT_FIELD_CLASS}
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-blue-300 mb-1">
+                              Lab Name Font Style (Letterhead)
+                            </label>
+                            <select
+                              value={labProfile.lab_name_font || 'Arial, Helvetica, sans-serif'}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, lab_name_font: e.target.value })
+                              }
+                              className={INPUT_FIELD_CLASS}
+                            >
+                              {LAB_NAME_FONT_OPTIONS.map((f) => (
+                                <option key={f.value} value={f.value}>
+                                  {f.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-blue-300 mb-1">
+                              Lab Name Color (Letterhead)
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="color"
+                                value={labProfile.lab_name_color || '#1e3a8a'}
+                                onChange={(e) =>
+                                  setLabProfile({ ...labProfile, lab_name_color: e.target.value })
+                                }
+                                className="h-9 w-12 rounded border border-slate-600 bg-slate-950 cursor-pointer"
+                              />
+                              <select
+                                value={labProfile.lab_name_color || '#1e3a8a'}
+                                onChange={(e) =>
+                                  setLabProfile({ ...labProfile, lab_name_color: e.target.value })
+                                }
+                                className={INPUT_FIELD_CLASS}
+                              >
+                                {LAB_NAME_COLOR_PRESETS.map((c) => (
+                                  <option key={c.hex} value={c.hex}>
+                                    {c.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl bg-white p-3 border border-slate-300">
+                          <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">
+                            Letterhead Lab Name Live Preview:
+                          </div>
+                          <div
+                            style={{
+                              fontFamily:
+                                labProfile.lab_name_font || 'Arial, Helvetica, sans-serif',
+                              color: labProfile.lab_name_color || '#1e3a8a',
+                            }}
+                            className="text-lg font-black tracking-wide uppercase"
+                          >
+                            {labProfile.print_lab_name || labProfile.lab_name}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Lab Address (Shown Under Lab Name)
+                        </label>
+                        <input
+                          type="text"
+                          value={labProfile.address || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, address: e.target.value })
+                          }
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-blue-300">
+                            Lab Logo (Left of Lab Name)
+                          </span>
+                          {labProfile.logo_url && (
+                            <button
+                              type="button"
+                              onClick={() => setLabProfile({ ...labProfile, logo_url: '' })}
+                              className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
+                            >
+                              Delete Logo
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageUpload(e, 'logo_url', false)}
+                          className="w-full text-xs text-slate-300"
+                        />
+                        {labProfile.logo_url && (
+                          <img
+                            src={labProfile.logo_url}
+                            alt="Lab Logo Preview"
+                            className="h-14 object-contain rounded p-1"
+                          />
+                        )}
+                      </div>
+
+                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-amber-300">
+                            ISO / Certificate Logo (Front of Lab Name)
+                          </span>
+                          {labProfile.iso_logo_url && (
+                            <button
+                              type="button"
+                              onClick={() => setLabProfile({ ...labProfile, iso_logo_url: '' })}
+                              className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
+                            >
+                              Delete ISO Logo
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageUpload(e, 'iso_logo_url', false)}
+                          className="w-full text-xs text-slate-300"
+                        />
+                        {labProfile.iso_logo_url && (
+                          <img
+                            src={labProfile.iso_logo_url}
+                            alt="ISO Logo Preview"
+                            className="h-14 object-contain rounded p-1"
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Mobile No. (Bottom Letterhead Bar)
+                        </label>
+                        <input
+                          type="text"
+                          value={labProfile.phone || ''}
+                          onChange={(e) => setLabProfile({ ...labProfile, phone: e.target.value })}
+                          placeholder="e.g. 9845980908"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Mon – Sat Opening &amp; Closing Time
+                        </label>
+                        <input
+                          type="text"
+                          value={labProfile.timings_mon_sat || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, timings_mon_sat: e.target.value })
+                          }
+                          placeholder="e.g. 7:30 AM – 8:30 PM"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-blue-300 mb-1">
+                          Sunday Opening &amp; Closing Time
+                        </label>
+                        <input
+                          type="text"
+                          value={labProfile.timings_sunday || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, timings_sunday: e.target.value })
+                          }
+                          placeholder="e.g. 8:00 AM – 1:00 PM"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-blue-300">Lab Technologist</span>
+                          {labProfile.tech_signature_url && (
+                            <button
+                              type="button"
+                              onClick={() => setLabProfile({ ...labProfile, tech_signature_url: '' })}
+                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                            >
+                              Delete Signature
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Technologist Name & Qualification"
+                          value={labProfile.tech_name || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, tech_name: e.target.value })
+                          }
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageUpload(e, 'tech_signature_url', true)}
+                          className="text-xs text-slate-300"
+                        />
+                        {labProfile.tech_signature_url && (
+                          <img
+                            src={labProfile.tech_signature_url}
+                            alt="Tech Signature"
+                            className="h-10 object-contain bg-slate-900 rounded p-1"
+                          />
+                        )}
+                      </div>
+
+                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-blue-300">
+                            Consultant Pathologist
+                          </span>
+                          {labProfile.pathologist_signature_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLabProfile({ ...labProfile, pathologist_signature_url: '' })
+                              }
+                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                            >
+                              Delete Signature
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Pathologist Name (e.g. Dr. ... MD Pathology)"
+                          value={labProfile.pathologist_name || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, pathologist_name: e.target.value })
+                          }
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageUpload(e, 'pathologist_signature_url', true)}
+                          className="text-xs text-slate-300"
+                        />
+                        {labProfile.pathologist_signature_url && (
+                          <img
+                            src={labProfile.pathologist_signature_url}
+                            alt="Pathologist Signature"
+                            className="h-10 object-contain bg-slate-900 rounded p-1"
+                          />
+                        )}
+                      </div>
+
+                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-blue-300">
+                            Microbiologist (Optional)
+                          </span>
+                          {labProfile.microbiologist_signature_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLabProfile({ ...labProfile, microbiologist_signature_url: '' })
+                              }
+                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                            >
+                              Delete Signature
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Microbiologist Name"
+                          value={labProfile.microbiologist_name || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, microbiologist_name: e.target.value })
+                          }
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageUpload(e, 'microbiologist_signature_url', true)}
+                          className="text-xs text-slate-300"
+                        />
+                        {labProfile.microbiologist_signature_url && (
+                          <img
+                            src={labProfile.microbiologist_signature_url}
+                            alt="Microbiologist Signature"
+                            className="h-10 object-contain bg-slate-900 rounded p-1"
+                          />
+                        )}
+                      </div>
+
+                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-blue-300">
+                            Biochemist (Optional)
+                          </span>
+                          {labProfile.biochemist_signature_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLabProfile({ ...labProfile, biochemist_signature_url: '' })
+                              }
+                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                            >
+                              Delete Signature
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Biochemist Name"
+                          value={labProfile.biochemist_name || ''}
+                          onChange={(e) =>
+                            setLabProfile({ ...labProfile, biochemist_name: e.target.value })
+                          }
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleImageUpload(e, 'biochemist_signature_url', true)}
+                          className="text-xs text-slate-300"
+                        />
+                        {labProfile.biochemist_signature_url && (
+                          <img
+                            src={labProfile.biochemist_signature_url}
+                            alt="Biochemist Signature"
+                            className="h-10 object-contain bg-slate-900 rounded p-1"
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                        className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
+                      >
+                        Save Branding &amp; Signatures
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </>
             )}
           </>
         )}
