@@ -12,6 +12,13 @@ import {
 const OWNER_ADMIN_EMAIL = (
   process.env.NEXT_PUBLIC_MASTER_ADMIN_EMAIL || "rajendrad181996@gmail.com"
 ).trim();
+const OWNER_ADMIN_EMAILS = Array.from(
+  new Set([
+    OWNER_ADMIN_EMAIL.toLowerCase(),
+    "rajendrad181996@gmail.com",
+    "rajendrad1896@gmail.com",
+  ])
+);
 const OWNER_ADMIN_PASSWORD = (
   process.env.NEXT_PUBLIC_MASTER_ADMIN_PASSWORD || ""
 ).trim();
@@ -64,7 +71,7 @@ export default function MasterAdminLoginPage() {
           : "";
 
       const isEnvOwnerMatch =
-        cleanEmail === OWNER_ADMIN_EMAIL.toLowerCase() &&
+        OWNER_ADMIN_EMAILS.includes(cleanEmail) &&
         ((OWNER_ADMIN_PASSWORD.length > 0 &&
           cleanPassword === OWNER_ADMIN_PASSWORD) ||
           (localOverridePass.length > 0 &&
@@ -83,7 +90,7 @@ export default function MasterAdminLoginPage() {
       if (error || !data?.user) {
         setErrorMsg(
           error?.message ||
-            "Invalid email or password. Check Supabase Auth or NEXT_PUBLIC_MASTER_ADMIN_PASSWORD."
+            "Invalid email or password. Check Supabase Auth or use forgot password click below."
         );
         setLoading(false);
         return;
@@ -94,11 +101,11 @@ export default function MasterAdminLoginPage() {
 
       if (
         role !== "super_admin" &&
-        cleanEmail !== OWNER_ADMIN_EMAIL.toLowerCase()
+        !OWNER_ADMIN_EMAILS.includes(cleanEmail)
       ) {
         await supabase.auth.signOut();
         setErrorMsg(
-          "Logged in to Supabase, but this account lacks super_admin role. Set role=super_admin in Supabase user metadata or use NEXT_PUBLIC_MASTER_ADMIN_EMAIL."
+          "Logged in to Supabase, but this account lacks super_admin role. Set role=super_admin in Supabase user metadata or use an authorized owner email."
         );
         setLoading(false);
         return;
