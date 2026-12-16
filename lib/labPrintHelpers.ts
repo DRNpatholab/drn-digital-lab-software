@@ -526,14 +526,14 @@ async function buildDirectPdfBlob(
         baselineY: number
       ) => {
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.8);
+        doc.setFontSize(9.5);
         doc.setTextColor(2, 6, 23);
         doc.text(label, x, baselineY);
         const labelW = doc.getTextWidth(label);
 
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.8);
-        doc.setTextColor(2, 6, 23);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9.5);
+        doc.setTextColor(51, 65, 85);
         doc.text(value, x + labelW + 1.5, baselineY);
       };
 
@@ -1044,20 +1044,20 @@ export function buildA4ReportHtml(
     <div style="border:1.5px solid #020617;border-radius:6px;padding:5px 9px;display:flex;justify-content:space-between;align-items:center;background:#f8fafc;gap:8px;width:100%;margin-bottom:5px;">
       <table style="width:78%;font-size:10px;line-height:1.35;border-collapse:collapse;color:#020617;">
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">PATIENT NAME:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${upperText(patient.title)} ${upperText(patient.patient_name)}</strong></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">REG / LAB ID:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${upperText(patient.reg_no)}</strong></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">PATIENT NAME:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.title)} ${upperText(patient.patient_name)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">REG / LAB ID:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.reg_no)}</span></td>
         </tr>
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">AGE / GENDER:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</strong></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">SAMPLE COLLECTION DATE:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${sampleCollectionExact}</strong></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">AGE / GENDER:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">SAMPLE COLLECTION DATE:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${sampleCollectionExact}</span></td>
         </tr>
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">REFERRED BY:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${upperText(patient.referring_doctor || 'SELF')}</strong></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">REPORT DATE:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${reportDateExact}</strong></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">REFERRED BY:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.referring_doctor || 'SELF')}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">REPORT DATE:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${reportDateExact}</span></td>
         </tr>
         ${
           patient.patient_type === 'B2B' && patient.b2b_partner_name
-            ? `<tr><td colspan="2" style="padding:1.5px 6px;white-space:nowrap;"><span style="font-size:10px;font-weight:800;color:#020617;">B2B PARTNER:</span> <strong style="font-size:10px;font-weight:900;color:#020617;">${upperText(patient.b2b_partner_name)}</strong></td></tr>`
+            ? `<tr><td colspan="2" style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">B2B PARTNER:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.b2b_partner_name)}</span></td></tr>`
             : ''
         }
       </table>

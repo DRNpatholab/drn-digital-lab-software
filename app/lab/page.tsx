@@ -409,6 +409,28 @@ function getTodayIso(): string {
   return new Date().toISOString().split('T')[0];
 }
 
+function mergePatientLists(
+  cloudList: PatientLabRecord[],
+  localList: PatientLabRecord[]
+): PatientLabRecord[] {
+  const byKey = new Map<string, PatientLabRecord>();
+  for (const item of localList) {
+    if (!item) continue;
+    const key = String(item.id || item.reg_no);
+    byKey.set(key, item);
+  }
+  for (const item of cloudList) {
+    if (!item) continue;
+    const key = String(item.id || item.reg_no);
+    byKey.set(key, item);
+  }
+  return Array.from(byKey.values()).sort((a, b) =>
+    String(b.created_at || b.visit_date || '').localeCompare(
+      String(a.created_at || a.visit_date || '')
+    )
+  );
+}
+
 export default function ClientLabPortal() {
   const router = useRouter();
 
@@ -436,6 +458,7 @@ export default function ClientLabPortal() {
   );
 
   const [labId, setLabId] = useState<string | null>(null);
+  const [labUsername, setLabUsername] = useState<string>('');
   const [planTier, setPlanTier] = useState<'starter' | 'pro'>('starter');
   const [isPlanDeactivated, setIsPlanDeactivated] = useState<boolean>(false);
   const [, setMachineInterfacingUnlocked] = useState<boolean>(false);
@@ -634,6 +657,9 @@ export default function ClientLabPortal() {
     if (normalized.id) {
       setLabId(String(normalized.id));
     }
+    if (normalized.username) {
+      setLabUsername(String(normalized.username).trim().toLowerCase());
+    }
     if (normalized.lab_name) {
       setLabProfile((prev) => ({
         ...prev,
@@ -643,6 +669,89 @@ export default function ClientLabPortal() {
     }
 
     safeSetLocalStorage('drn_active_lab', JSON.stringify(normalized));
+  }
+
+  async function syncPatientsToCloud(
+    records: PatientLabRecord[],
+    explicitLabId?: string | null,
+    explicitUsername?: string
+  ) {
+    if (!records || records.length === 0) return;
+    const activeLocal =
+      typeof window !== 'undefined'
+        ? JSON.parse(localStorage.getItem('drn_active_lab') || 'null')
+        : null;
+    const effectiveLabId = String(
+      explicitLabId || labId || activeLocal?.id || 'default-lab'
+    );
+    const effectiveUser = String(
+      explicitUsername ||
+        labUsername ||
+        activeLocal?.username ||
+        activeLocal?.email ||
+        ''
+    )
+      .trim()
+      .toLowerCase();
+
+    try {
+      const supabase = getSupabase();
+      const rows = records.map((p) => ({
+        id: String(p.id),
+        lab_id: effectiveLabId,
+        lab_username: effectiveUser,
+        reg_no: p.reg_no,
+        visit_date: p.visit_date,
+        patient_name: p.patient_name,
+        payload: p,
+        is_cancelled: Boolean(p.is_cancelled),
+        updated_at: new Date().toISOString(),
+      }));
+      await supabase.from('lab_patients').upsert(rows, { onConflict: 'id' });
+    } catch {
+      // Ignore offline/network sync issues; local cache stays intact
+    }
+  }
+
+  async function fetchPatientsFromCloud(
+    effectiveLabId?: string | null,
+    effectiveUsername?: string
+  ): Promise<PatientLabRecord[]> {
+    try {
+      const supabase = getSupabase();
+      const cleanUser = String(effectiveUsername || '').trim().toLowerCase();
+      let query = supabase
+        .from('lab_patients')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (effectiveLabId && cleanUser) {
+        query = query.or(
+          `lab_id.eq.${effectiveLabId},lab_username.eq.${cleanUser}`
+        );
+      } else if (effectiveLabId) {
+        query = query.eq('lab_id', effectiveLabId);
+      } else if (cleanUser) {
+        query = query.eq('lab_username', cleanUser);
+      }
+
+      const { data, error } = await query;
+      if (error || !Array.isArray(data)) return [];
+
+      const parsed: PatientLabRecord[] = [];
+      for (const row of data) {
+        if (row?.payload && typeof row.payload === 'object') {
+          const rec = row.payload as PatientLabRecord;
+          parsed.push({
+            ...rec,
+            is_cancelled: Boolean(row.is_cancelled ?? rec.is_cancelled),
+          });
+        }
+      }
+      return parsed;
+    } catch {
+      return [];
+    }
   }
 
   useEffect(() => {
@@ -711,9 +820,11 @@ export default function ClientLabPortal() {
     };
   }, [router]);
 
-  function savePatientsList(nextList: PatientLabRecord[]) {
+  function savePatientsList(nextList: PatientLabRecord[], changedPatient?: PatientLabRecord) {
     setPatients(nextList);
     safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(nextList));
+    const recordsToSync = changedPatient ? [changedPatient] : nextList;
+    void syncPatientsToCloud(recordsToSync);
   }
 
   function recordDoctorName(docName: string) {
@@ -750,6 +861,10 @@ export default function ClientLabPortal() {
     const supabase = getSupabase();
     try {
       let localBranding: Partial<LabBrandingConfig> = {};
+      let localPatientsCached: PatientLabRecord[] = [];
+      let resolvedUserId: string | null = null;
+      let resolvedUsername = '';
+
       if (typeof window !== 'undefined') {
         const cachedPlatform = localStorage.getItem('drn_platform_settings_cache');
         if (cachedPlatform) {
@@ -803,6 +918,10 @@ export default function ClientLabPortal() {
 
         if (activeLabObj) {
           applyLabRecordToState(activeLabObj);
+          if (activeLabObj.id) resolvedUserId = String(activeLabObj.id);
+          if (activeLabObj.username) {
+            resolvedUsername = String(activeLabObj.username).trim().toLowerCase();
+          }
         }
 
         const cachedBilledCounts = localStorage.getItem('drn_monthly_billed_counts_v1');
@@ -816,7 +935,10 @@ export default function ClientLabPortal() {
         }
 
         const cachedPatients = localStorage.getItem('drn_lab_patients_v1');
-        if (cachedPatients) setPatients(JSON.parse(cachedPatients));
+        if (cachedPatients) {
+          localPatientsCached = JSON.parse(cachedPatients);
+          setPatients(localPatientsCached);
+        }
 
         const cachedB2B = localStorage.getItem('drn_b2b_partners');
         if (cachedB2B) setB2BPartners(JSON.parse(cachedB2B));
@@ -870,9 +992,13 @@ export default function ClientLabPortal() {
         typeof window !== 'undefined'
           ? JSON.parse(localStorage.getItem('drn_active_lab') || 'null')
           : null;
-      const userId = authData?.user?.id || activeLocalLab?.id || null;
-      const userUsername = activeLocalLab?.username || activeLocalLab?.email || null;
+      const userId = authData?.user?.id || activeLocalLab?.id || resolvedUserId || null;
+      const userUsername =
+        activeLocalLab?.username || activeLocalLab?.email || resolvedUsername || '';
       if (userId) setLabId(String(userId));
+      if (userUsername) setLabUsername(String(userUsername).trim().toLowerCase());
+
+      let effectiveLookupId = userId;
 
       if (userId || userUsername) {
         let labsTableData: any = null;
@@ -895,7 +1021,7 @@ export default function ClientLabPortal() {
           labsTableData = byUserRes.data;
         }
 
-        const effectiveLookupId = labsTableData?.id || userId;
+        effectiveLookupId = labsTableData?.id || userId;
         const { data: profileTableData } =
           effectiveLookupId && !String(effectiveLookupId).startsWith('LAB-')
             ? await supabase
@@ -976,6 +1102,22 @@ export default function ClientLabPortal() {
             safeSetLocalStorage('drn_b2b_partners', JSON.stringify(b2bRows));
           }
         }
+      }
+
+      const cloudPatients = await fetchPatientsFromCloud(
+        effectiveLookupId,
+        userUsername
+      );
+      const mergedPatients = mergePatientLists(cloudPatients, localPatientsCached);
+      setPatients(mergedPatients);
+      safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(mergedPatients));
+
+      const cloudIds = new Set(cloudPatients.map((c) => String(c.id)));
+      const localOnly = localPatientsCached.filter(
+        (lp) => !cloudIds.has(String(lp.id))
+      );
+      if (localOnly.length > 0) {
+        void syncPatientsToCloud(localOnly, effectiveLookupId, userUsername);
       }
     } catch (err) {
       console.error('Portal init error:', err);
@@ -1174,7 +1316,7 @@ export default function ClientLabPortal() {
     };
 
     const nextPatients = [newRecord, ...patients];
-    savePatientsList(nextPatients);
+    savePatientsList(nextPatients, newRecord);
     setSelectedPatientIdForBilling(newRecord.id);
     setSelectedTests([]);
     setDiscountAmount('0');
@@ -1224,22 +1366,25 @@ export default function ClientLabPortal() {
     if (!editingPatient || !editPatName.trim()) return;
     const cleanDoc = editPatDoctor.trim() || 'Self';
     recordDoctorName(cleanDoc);
-    const updatedList = patients.map((p) =>
-      p.id === editingPatient.id
-        ? {
-            ...p,
-            title: editPatTitle,
-            patient_name: editPatName.trim(),
-            age: editPatAge.trim() || p.age,
-            age_unit: editPatAgeUnit,
-            gender: editPatGender,
-            phone: editPatPhone.trim(),
-            address: editPatAddress.trim(),
-            referring_doctor: cleanDoc,
-          }
-        : p
-    );
-    savePatientsList(updatedList);
+    let updatedRec: PatientLabRecord | undefined;
+    const updatedList = patients.map((p) => {
+      if (p.id === editingPatient.id) {
+        updatedRec = {
+          ...p,
+          title: editPatTitle,
+          patient_name: editPatName.trim(),
+          age: editPatAge.trim() || p.age,
+          age_unit: editPatAgeUnit,
+          gender: editPatGender,
+          phone: editPatPhone.trim(),
+          address: editPatAddress.trim(),
+          referring_doctor: cleanDoc,
+        };
+        return updatedRec;
+      }
+      return p;
+    });
+    savePatientsList(updatedList, updatedRec);
     setEditingPatient(null);
     setStatusBanner({
       type: 'ok',
@@ -1371,7 +1516,7 @@ export default function ClientLabPortal() {
     };
 
     const nextList = patients.map((p) => (p.id === updatedPatient.id ? updatedPatient : p));
-    savePatientsList(nextList);
+    savePatientsList(nextList, updatedPatient);
 
     if (!wasAlreadyBilled) {
       const billMonth = (updatedPatient.visit_date || activeMonthKey).slice(0, 7);
@@ -1464,17 +1609,20 @@ export default function ClientLabPortal() {
   }
 
   function handleClearPendingCredit(patient: PatientLabRecord) {
-    const updatedList = patients.map((p) =>
-      p.id === patient.id
-        ? {
-            ...p,
-            paid_amount: Number(p.net_payable || 0),
-            balance_due: 0,
-            payment_status: 'Paid' as const,
-          }
-        : p
-    );
-    savePatientsList(updatedList);
+    let updatedRec: PatientLabRecord | undefined;
+    const updatedList = patients.map((p) => {
+      if (p.id === patient.id) {
+        updatedRec = {
+          ...p,
+          paid_amount: Number(p.net_payable || 0),
+          balance_due: 0,
+          payment_status: 'Paid' as const,
+        };
+        return updatedRec;
+      }
+      return p;
+    });
+    savePatientsList(updatedList, updatedRec);
     setStatusBanner({
       type: 'ok',
       text: `Cleared pending/credit for ${patient.patient_name} (${patient.reg_no}) — Now marked Paid.`,
@@ -1644,18 +1792,21 @@ export default function ClientLabPortal() {
     if (!activeResultPatient) return;
     const hasAnyVal = Object.values(draftResults).some((v) => String(v || '').trim() !== '');
     const nowIso = new Date().toISOString();
-    const updatedList = patients.map((p) =>
-      p.id === activeResultPatient.id
-        ? {
-            ...p,
-            results: draftResults,
-            results_entered: hasAnyVal || p.results_entered,
-            report_generated_at: hasAnyVal ? nowIso : p.report_generated_at,
-            sample_status: hasAnyVal ? 'Report Ready' : sampleStatusDraft,
-          }
-        : p
-    );
-    savePatientsList(updatedList);
+    let updatedRec: PatientLabRecord | undefined;
+    const updatedList = patients.map((p) => {
+      if (p.id === activeResultPatient.id) {
+        updatedRec = {
+          ...p,
+          results: draftResults,
+          results_entered: hasAnyVal || p.results_entered,
+          report_generated_at: hasAnyVal ? nowIso : p.report_generated_at,
+          sample_status: hasAnyVal ? 'Report Ready' : sampleStatusDraft,
+        };
+        return updatedRec;
+      }
+      return p;
+    });
+    savePatientsList(updatedList, updatedRec);
     setActiveResultPatient(null);
     setStatusBanner({
       type: 'ok',
@@ -1670,12 +1821,19 @@ export default function ClientLabPortal() {
       return;
     }
 
-    const updatedList = patients.map((p) =>
-      p.id === cancellingPatient.id
-        ? { ...p, is_cancelled: true, cancel_reason: cancelReasonInput.trim() }
-        : p
-    );
-    savePatientsList(updatedList);
+    let cancelledRec: PatientLabRecord | undefined;
+    const updatedList = patients.map((p) => {
+      if (p.id === cancellingPatient.id) {
+        cancelledRec = {
+          ...p,
+          is_cancelled: true,
+          cancel_reason: cancelReasonInput.trim(),
+        };
+        return cancelledRec;
+      }
+      return p;
+    });
+    savePatientsList(updatedList, cancelledRec);
 
     try {
       const supabase = getSupabase();
