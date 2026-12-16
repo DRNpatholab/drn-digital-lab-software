@@ -5,16 +5,23 @@ export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const role = request.cookies.get("drn_role")?.value;
 
-  if (pathname.startsWith("/admin") && role !== "super_admin") {
+  if (
+    (pathname === "/admin" || pathname.startsWith("/admin/")) &&
+    role !== "super_admin"
+  ) {
     return NextResponse.redirect(new URL("/master-login", request.url));
   }
 
-  if (pathname.startsWith("/lab") && role !== "lab" && role !== "super_admin") {
+  if (
+    (pathname === "/lab" || pathname.startsWith("/lab/")) &&
+    role !== "lab" &&
+    role !== "super_admin"
+  ) {
     return NextResponse.redirect(new URL("/", request.url));
   }
 
   if (
-    pathname.startsWith("/b2b") &&
+    (pathname === "/b2b" || pathname.startsWith("/b2b/")) &&
     role !== "b2b" &&
     role !== "lab" &&
     role !== "super_admin"
@@ -26,5 +33,5 @@ export function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/admin/:path*", "/lab/:path*", "/b2b/:path*"],
+  matcher: ["/admin", "/admin/:path*", "/lab", "/lab/:path*", "/b2b", "/b2b/:path*"],
 };

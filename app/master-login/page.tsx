@@ -51,8 +51,10 @@ export default function MasterAdminLoginPage() {
     document.cookie = `drn_role=super_admin; path=/; max-age=86400; SameSite=Lax`;
     if (typeof window !== "undefined") {
       sessionStorage.setItem("drn_master_admin_auth", "1");
+      window.location.assign("/admin");
+    } else {
+      router.replace("/admin");
     }
-    router.replace("/admin");
   };
 
   const handleAdminSignIn = async (e: React.FormEvent) => {

@@ -211,8 +211,10 @@ export default function MasterAdminDashboard() {
     if (typeof window === "undefined") return;
 
     const hasMasterSession =
-      sessionStorage.getItem("drn_master_session_active") === "1" &&
-      document.cookie.includes("drn_role=admin");
+      (sessionStorage.getItem("drn_master_admin_auth") === "1" ||
+        sessionStorage.getItem("drn_master_session_active") === "1") &&
+      (document.cookie.includes("drn_role=super_admin") ||
+        document.cookie.includes("drn_role=admin"));
 
     if (!hasMasterSession) {
       router.replace("/master-login");
@@ -620,10 +622,13 @@ export default function MasterAdminDashboard() {
     const targetLab =
       labs.find((l) => l.id === req.lab_id) ||
       labs.find(
-        (l) => l.lab_name.toLowerCase() === String(req.lab_name || "").toLowerCase()
+        (l) =>
+          l.lab_name.toLowerCase() === String(req.lab_name || "").toLowerCase()
       );
     if (!targetLab) {
-      flash(`Could not find matching lab "${req.lab_name}" for UTR ${req.utr_number}.`);
+      flash(
+        `Could not find matching lab "${req.lab_name}" for UTR ${req.utr_number}.`
+      );
       return;
     }
 
@@ -765,9 +770,10 @@ export default function MasterAdminDashboard() {
     } catch {
       // Ignore
     }
+    sessionStorage.removeItem("drn_master_admin_auth");
     sessionStorage.removeItem("drn_master_session_active");
-    document.cookie = "drn_role=; path=/; max-age=0";
-    router.push("/master-login");
+    document.cookie = "drn_role=; path=/; max-age=0; SameSite=Lax";
+    window.location.assign("/master-login");
   };
 
   if (authChecking) {
