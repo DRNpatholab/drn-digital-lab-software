@@ -417,16 +417,13 @@ export default function ClientLabPortal() {
   const [showPackageListView, setShowPackageListView] = useState(false);
   const [referralSubView, setReferralSubView] = useState<'referrals' | 'income'>('referrals');
 
-  // Dismissible 7-day expiry warning banner
   const [dismissedExpiryWarningForDate, setDismissedExpiryWarningForDate] =
     useState<string>('');
 
-  // Expanded patient details in Patient Summary Details tab
   const [expandedSummaryPatientId, setExpandedSummaryPatientId] = useState<string | null>(
     null
   );
 
-  // Row dropdown menus for merged buttons on Today's Summary
   const [openReportMenuId, setOpenReportMenuId] = useState<string | null>(null);
   const [openBillMenuId, setOpenBillMenuId] = useState<string | null>(null);
   const [openBarcodeTokenMenuId, setOpenBarcodeTokenMenuId] = useState<string | null>(null);
@@ -445,7 +442,6 @@ export default function ClientLabPortal() {
   const [labMonthlyLimit, setLabMonthlyLimit] = useState<number>(500);
   const [extraPatientCredits, setExtraPatientCredits] = useState<number>(0);
 
-  // Permanent non-decreasing monthly billed counter per YYYY-MM
   const [monthlyBilledCountsMap, setMonthlyBilledCountsMap] = useState<Record<string, number>>(
     {}
   );
@@ -515,7 +511,6 @@ export default function ClientLabPortal() {
   const [newPkgDesc, setNewPkgDesc] = useState('');
   const [newPkgTestCodesInput, setNewPkgTestCodesInput] = useState('CBC, FBS, LFT, KFT, TSH');
 
-  // Patient Enrollment State
   const [todayStr, setTodayStr] = useState<string>('');
   const [currentMonthKey, setCurrentMonthKey] = useState<string>('');
   const [visitDate, setVisitDate] = useState<string>('');
@@ -534,7 +529,6 @@ export default function ClientLabPortal() {
   const [selectedB2BId, setSelectedB2BId] = useState('');
   const [selectedPatientIdForBilling, setSelectedPatientIdForBilling] = useState<string>('');
 
-  // Bill Calculate Popup State (Quote price without saving)
   const [showBillCalcModal, setShowBillCalcModal] = useState(false);
   const [calcSearch, setCalcSearch] = useState('');
   const [calcSelectedTests, setCalcSelectedTests] = useState<BilledTestItem[]>([]);
@@ -557,7 +551,6 @@ export default function ClientLabPortal() {
     useState<PatientLabRecord['sample_status']>('Report Ready');
   const [machinePortText, setMachinePortText] = useState('');
 
-  // Edit Patient modal state
   const [editingPatient, setEditingPatient] = useState<PatientLabRecord | null>(null);
   const [editPatTitle, setEditPatTitle] = useState('Mr.');
   const [editPatName, setEditPatName] = useState('');
@@ -603,6 +596,55 @@ export default function ClientLabPortal() {
     return list;
   }, [savedDoctorsList, patients]);
 
+  function applyLabRecordToState(recordObj: any) {
+    const normalized = normalizeLabMonthlyUsage(recordObj);
+    const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
+      resolveLabPlanAndInterfacing(normalized);
+
+    setPlanTier(resolvedTier);
+    setIsPlanDeactivated(isInactivePlan);
+    setMachineInterfacingUnlocked(machineInterfacingEnabled);
+    safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
+    safeSetLocalStorage(
+      'drn_machine_interface_active',
+      machineInterfacingEnabled ? '1' : '0'
+    );
+
+    const mLim = Number(
+      normalized.monthly_limit ?? normalized.monthly_patient_limit ?? 500
+    );
+    if (!Number.isNaN(mLim) && mLim > 0) {
+      setLabMonthlyLimit(mLim);
+      safeSetLocalStorage('drn_lab_monthly_limit', String(mLim));
+    }
+
+    const extCreds = Number(
+      normalized.extra_credits ?? normalized.extra_patient_credits ?? 0
+    );
+    if (!Number.isNaN(extCreds)) {
+      setExtraPatientCredits(Math.max(0, extCreds));
+      safeSetLocalStorage('drn_lab_extra_credits', String(Math.max(0, extCreds)));
+    }
+
+    const nextExpiry =
+      normalized.expiry_date || normalized.subscription_ends_at || null;
+    setSubscriptionEndsAt(nextExpiry);
+    setDismissedExpiryWarningForDate('');
+
+    if (normalized.id) {
+      setLabId(String(normalized.id));
+    }
+    if (normalized.lab_name) {
+      setLabProfile((prev) => ({
+        ...prev,
+        lab_name: normalized.lab_name,
+        print_lab_name: normalized.lab_name,
+      }));
+    }
+
+    safeSetLocalStorage('drn_active_lab', JSON.stringify(normalized));
+  }
+
   useEffect(() => {
     if (titleManuallyEdited && !/^dr\.?\s/i.test(patientName.trim())) {
       return;
@@ -613,7 +655,6 @@ export default function ClientLabPortal() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    // Require active login session before allowing /lab access; otherwise redirect to Welcome & Login page (/)
     const hasActiveLabObj = Boolean(localStorage.getItem('drn_active_lab'));
     const hasSessionFlag = sessionStorage.getItem('drn_lab_session_active') === '1';
     const hasRoleCookie = document.cookie.includes('drn_role=lab');
@@ -630,9 +671,14 @@ export default function ClientLabPortal() {
     setCurrentMonthKey(iso.slice(0, 7));
     void initLabPortal();
 
-    const handlePlanSyncEvent = () => {
+    const handlePlanSyncEvent = (ev: Event) => {
       if (typeof window === 'undefined') return;
       try {
+        const customEv = ev as CustomEvent;
+        if (customEv?.detail && typeof customEv.detail === 'object') {
+          applyLabRecordToState(customEv.detail);
+          return;
+        }
         const rawActive = localStorage.getItem('drn_active_lab');
         const allSaasLabs = JSON.parse(localStorage.getItem('drn_saas_labs') || '[]');
         if (rawActive) {
@@ -640,44 +686,17 @@ export default function ClientLabPortal() {
           if (Array.isArray(allSaasLabs)) {
             const latestAdminRow = allSaasLabs.find(
               (l: any) =>
-                l.id === activeObj.id ||
+                (l.id && activeObj.id && String(l.id) === String(activeObj.id)) ||
                 (l.username &&
                   activeObj.username &&
-                  String(l.username).toLowerCase() === String(activeObj.username).toLowerCase())
+                  String(l.username).toLowerCase() ===
+                    String(activeObj.username).toLowerCase())
             );
             if (latestAdminRow) {
-              activeObj = { ...activeObj, ...latestAdminRow };
+              activeObj = { ...latestAdminRow, id: latestAdminRow.id || activeObj.id };
             }
           }
-          const parsed = normalizeLabMonthlyUsage(activeObj);
-          const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
-            resolveLabPlanAndInterfacing(parsed);
-          setPlanTier(resolvedTier);
-          setIsPlanDeactivated(isInactivePlan);
-          setMachineInterfacingUnlocked(machineInterfacingEnabled);
-          safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
-          safeSetLocalStorage(
-            'drn_machine_interface_active',
-            machineInterfacingEnabled ? '1' : '0'
-          );
-          safeSetLocalStorage('drn_active_lab', JSON.stringify(parsed));
-
-          const mLim = Number(parsed.monthly_limit ?? parsed.monthly_patient_limit ?? 500);
-          if (!Number.isNaN(mLim) && mLim > 0) {
-            setLabMonthlyLimit(mLim);
-            safeSetLocalStorage('drn_lab_monthly_limit', String(mLim));
-          }
-
-          const ext = Number(parsed.extra_credits ?? parsed.extra_patient_credits ?? 0);
-          if (!Number.isNaN(ext)) {
-            setExtraPatientCredits(Math.max(0, ext));
-            safeSetLocalStorage('drn_lab_extra_credits', String(Math.max(0, ext)));
-          }
-
-          if (parsed.expiry_date || parsed.subscription_ends_at) {
-            setSubscriptionEndsAt(parsed.expiry_date || parsed.subscription_ends_at);
-            setDismissedExpiryWarningForDate('');
-          }
+          applyLabRecordToState(activeObj);
         }
       } catch {
         // Ignore sync error
@@ -772,63 +791,18 @@ export default function ClientLabPortal() {
         if (activeLabObj && Array.isArray(allSaasLabs)) {
           const matchedFromAdmin = allSaasLabs.find(
             (l: any) =>
-              l.id === activeLabObj.id ||
+              (l.id && activeLabObj.id && String(l.id) === String(activeLabObj.id)) ||
               (l.username &&
                 activeLabObj.username &&
                 String(l.username).toLowerCase() === String(activeLabObj.username).toLowerCase())
           );
           if (matchedFromAdmin) {
-            activeLabObj = { ...activeLabObj, ...matchedFromAdmin };
+            activeLabObj = { ...matchedFromAdmin, id: matchedFromAdmin.id || activeLabObj.id };
           }
         }
 
         if (activeLabObj) {
-          const normalizedLab = normalizeLabMonthlyUsage(activeLabObj);
-          safeSetLocalStorage('drn_active_lab', JSON.stringify(normalizedLab));
-          if (normalizedLab.id) setLabId(String(normalizedLab.id));
-
-          const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
-            resolveLabPlanAndInterfacing(normalizedLab);
-          setPlanTier(resolvedTier);
-          setIsPlanDeactivated(isInactivePlan);
-          setMachineInterfacingUnlocked(machineInterfacingEnabled);
-          safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
-          safeSetLocalStorage(
-            'drn_machine_interface_active',
-            machineInterfacingEnabled ? '1' : '0'
-          );
-
-          const mLimit = Number(
-            normalizedLab.monthly_limit ??
-              normalizedLab.monthly_patient_limit ??
-              parsedPlatform.starter_monthly_limit
-          );
-          if (!Number.isNaN(mLimit) && mLimit > 0) {
-            setLabMonthlyLimit(mLimit);
-            safeSetLocalStorage('drn_lab_monthly_limit', String(mLimit));
-          }
-
-          const extCreds = Number(
-            normalizedLab.extra_credits ?? normalizedLab.extra_patient_credits ?? 0
-          );
-          if (!Number.isNaN(extCreds)) {
-            setExtraPatientCredits(Math.max(0, extCreds));
-            safeSetLocalStorage('drn_lab_extra_credits', String(Math.max(0, extCreds)));
-          }
-
-          if (normalizedLab.expiry_date || normalizedLab.subscription_ends_at) {
-            setSubscriptionEndsAt(
-              normalizedLab.expiry_date || normalizedLab.subscription_ends_at
-            );
-          }
-
-          if (normalizedLab.lab_name) {
-            setLabProfile((prev) => ({
-              ...prev,
-              lab_name: normalizedLab.lab_name,
-              print_lab_name: normalizedLab.lab_name,
-            }));
-          }
+          applyLabRecordToState(activeLabObj);
         }
 
         const cachedBilledCounts = localStorage.getItem('drn_monthly_billed_counts_v1');
@@ -897,55 +871,48 @@ export default function ClientLabPortal() {
           ? JSON.parse(localStorage.getItem('drn_active_lab') || 'null')
           : null;
       const userId = authData?.user?.id || activeLocalLab?.id || null;
+      const userUsername = activeLocalLab?.username || activeLocalLab?.email || null;
       if (userId) setLabId(String(userId));
 
-      if (userId) {
-        const { data: labsTableData } = await supabase
-          .from('labs')
-          .select('*')
-          .eq('id', userId)
-          .maybeSingle();
+      if (userId || userUsername) {
+        let labsTableData: any = null;
+        if (userId) {
+          const byIdRes = await supabase
+            .from('labs')
+            .select('*')
+            .eq('id', userId)
+            .maybeSingle();
+          labsTableData = byIdRes.data;
+        }
+        if (!labsTableData && userUsername) {
+          const byUserRes = await supabase
+            .from('labs')
+            .select('*')
+            .ilike('username', String(userUsername))
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          labsTableData = byUserRes.data;
+        }
 
-        const { data: profileTableData } = !String(userId).startsWith('LAB-')
-          ? await supabase.from('lab_profiles').select('*').eq('id', userId).maybeSingle()
-          : { data: null };
+        const effectiveLookupId = labsTableData?.id || userId;
+        const { data: profileTableData } =
+          effectiveLookupId && !String(effectiveLookupId).startsWith('LAB-')
+            ? await supabase
+                .from('lab_profiles')
+                .select('*')
+                .eq('id', effectiveLookupId)
+                .maybeSingle()
+            : { data: null };
 
-        const combined = { ...(profileTableData || {}), ...(labsTableData || {}) };
+        const combined = labsTableData
+          ? { ...(profileTableData || {}), ...labsTableData }
+          : null;
+
         if (combined && (combined.lab_name || combined.id)) {
-          const { resolvedTier, isInactivePlan, machineInterfacingEnabled } =
-            resolveLabPlanAndInterfacing(combined);
-          setPlanTier(resolvedTier);
-          setIsPlanDeactivated(isInactivePlan);
-          setMachineInterfacingUnlocked(machineInterfacingEnabled);
-          safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
-          safeSetLocalStorage(
-            'drn_machine_interface_active',
-            machineInterfacingEnabled ? '1' : '0'
-          );
-
-          const dbLimit = combined.monthly_limit ?? combined.monthly_patient_limit;
-          if (dbLimit !== undefined && dbLimit !== null) {
-            const mLim = Number(dbLimit);
-            setLabMonthlyLimit(mLim);
-            safeSetLocalStorage('drn_lab_monthly_limit', String(mLim));
-          } else {
-            setLabMonthlyLimit(parsedPlatform.starter_monthly_limit);
-          }
-          const dbExtra = combined.extra_credits ?? combined.extra_patient_credits;
-          if (dbExtra !== undefined && dbExtra !== null) {
-            const ext = Number(dbExtra);
-            setExtraPatientCredits(ext);
-            safeSetLocalStorage('drn_lab_extra_credits', String(ext));
-          }
-
-          if (combined.expiry_date || combined.subscription_ends_at) {
-            setSubscriptionEndsAt(combined.expiry_date || combined.subscription_ends_at);
-          }
-
-          const mergedActive = { ...(activeLocalLab || {}), ...combined };
-          safeSetLocalStorage('drn_active_lab', JSON.stringify(mergedActive));
+          applyLabRecordToState(combined);
           window.dispatchEvent(
-            new CustomEvent('drn-lab-plan-updated', { detail: mergedActive })
+            new CustomEvent('drn-lab-plan-updated', { detail: combined })
           );
 
           setLabProfile((prev) => ({
@@ -999,7 +966,7 @@ export default function ClientLabPortal() {
           }));
         }
 
-        if (!String(userId).startsWith('LAB-')) {
+        if (effectiveLookupId && !String(effectiveLookupId).startsWith('LAB-')) {
           const { data: b2bRows } = await supabase
             .from('b2b_partners')
             .select('*')
@@ -1017,7 +984,6 @@ export default function ClientLabPortal() {
     }
   }
 
-  // Exact daily countdown from expiry_date (decreases every day)
   const remainingDays = useMemo(() => {
     if (!subscriptionEndsAt) return 0;
     const baseToday = todayStr || getTodayIso();
@@ -2103,7 +2069,6 @@ export default function ClientLabPortal() {
           planTier={planTier}
         />
 
-        {/* Dismissible 7-Day Expiry Pop-up Banner (with ❌ button when 1–7 days left) */}
         {showDismissibleExpiryReminder && (
           <div className="bg-amber-500 text-slate-950 rounded-2xl px-4 py-3 shadow-2xl border-2 border-amber-200 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs sm:text-sm font-black">
@@ -2198,7 +2163,6 @@ export default function ClientLabPortal() {
           </div>
         </header>
 
-        {/* Compulsory Subscription Lock Screen (0 Days Left — NO ❌ button, hides enrollment until approved) */}
         {isSubscriptionExpired ? (
           <div className="bg-slate-900 border-2 border-red-500/80 rounded-2xl p-6 md:p-10 text-center space-y-5 shadow-2xl">
             <div className="inline-block px-4 py-1.5 rounded-full bg-red-950 border border-red-500 text-red-200 text-xs font-black uppercase tracking-wider">
@@ -3597,7 +3561,13 @@ export default function ClientLabPortal() {
                                                   }`}
                                                 >
                                                   <span className="truncate">{param.name}:</span>
-                                                  <span className="font-bold shrink-0">
+                                                  <span
+                                                    className={
+                                                      isAbn
+                                                        ? 'font-bold shrink-0 text-white'
+                                                        : 'font-normal shrink-0 text-slate-200'
+                                                    }
+                                                  >
                                                     {val || 'Pending'} {param.unit}
                                                     {isAbn && (
                                                       <span className="ml-1.5 text-red-400 font-black">
@@ -4524,7 +4494,7 @@ export default function ClientLabPortal() {
                         >
                           <div
                             className={`sm:col-span-4 text-xs ${
-                              isAbnormal ? 'font-black text-white' : 'font-semibold text-white'
+                              isAbnormal ? 'font-black text-white' : 'font-normal text-slate-200'
                             }`}
                           >
                             {param.name}
@@ -4545,7 +4515,7 @@ export default function ClientLabPortal() {
                               className={`w-full rounded bg-slate-900 border px-2.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-400 ${
                                 isAbnormal
                                   ? 'border-red-500 font-black'
-                                  : 'border-slate-600 font-bold'
+                                  : 'border-slate-600 font-normal'
                               }`}
                             />
                           </div>

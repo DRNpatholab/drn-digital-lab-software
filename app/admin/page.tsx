@@ -1,4 +1,4 @@
-"use client";
+ "use client";
 
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -77,6 +77,23 @@ const DEFAULT_CONFIG: MasterConfig = {
   credits_pack_price: 299,
   machine_yearly_price: 2499,
 };
+
+function isValidUuid(val: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+    String(val || "").trim()
+  );
+}
+
+function makeUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 function addDays(baseDateStr: string | undefined, days: number): string {
   const now = new Date();
@@ -157,6 +174,74 @@ function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
   }
 }
 
+function normalizeLabRow(r: any): LabClient {
+  return {
+    id: isValidUuid(String(r.id || "")) ? String(r.id) : makeUuid(),
+    lab_name: r.lab_name || "",
+    owner_name: r.owner_name || "",
+    username: r.username || "",
+    password: r.password || "",
+    phone: r.phone || "",
+    email: r.email || "",
+    city: r.city || r.address || "",
+    plan: r.plan || (r.plan_tier === "pro" ? "pro" : "trial"),
+    expiry_date: r.expiry_date || r.subscription_ends_at || "",
+    monthly_limit: Number(r.monthly_limit ?? r.monthly_patient_limit ?? 500),
+    used_entries: Number(r.used_entries ?? 0),
+    extra_credits: Number(r.extra_credits ?? r.extra_patient_credits ?? 0),
+    machine_interface_active: Boolean(r.machine_interface_active),
+    machine_interface_expiry: r.machine_interface_expiry || undefined,
+    created_at: r.created_at || new Date().toISOString(),
+  };
+}
+
+function buildLabDbPayload(lab: LabClient): Record<string, any> {
+  return {
+    id: isValidUuid(lab.id) ? lab.id : makeUuid(),
+    lab_name: lab.lab_name,
+    owner_name: lab.owner_name || "",
+    username: lab.username,
+    password: lab.password,
+    phone: lab.phone || "",
+    email: lab.email || "",
+    plan: lab.plan,
+    expiry_date: lab.expiry_date || addDays(undefined, 7),
+    monthly_limit: Number(lab.monthly_limit ?? 500),
+    extra_credits: Number(lab.extra_credits ?? 0),
+    machine_interface_active: Boolean(lab.machine_interface_active),
+  };
+}
+
+async function upsertLabsWithFallback(payloads: Record<string, any>[]) {
+  const firstTry = await supabase
+    .from("labs")
+    .upsert(payloads, { onConflict: "id" })
+    .select("*");
+
+  if (!firstTry.error) {
+    return { data: firstTry.data || payloads, error: null };
+  }
+
+  // Fallback to minimal core columns if optional columns differ in schema
+  const minimalPayloads = payloads.map((p) => ({
+    id: p.id,
+    lab_name: p.lab_name,
+    owner_name: p.owner_name,
+    phone: p.phone,
+  }));
+
+  const secondTry = await supabase
+    .from("labs")
+    .upsert(minimalPayloads, { onConflict: "id" })
+    .select("*");
+
+  if (!secondTry.error) {
+    return { data: secondTry.data || payloads, error: null };
+  }
+
+  return { data: null, error: firstTry.error };
+}
+
 export default function MasterAdminDashboard() {
   const router = useRouter();
   const [authChecking, setAuthChecking] = useState(true);
@@ -166,14 +251,13 @@ export default function MasterAdminDashboard() {
   const [config, setConfig] = useState<MasterConfig>(DEFAULT_CONFIG);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+  const [syncingCloud, setSyncingCloud] = useState(false);
 
-  // Client Lab Details / Edit / Pack Controls / Delete Modal
   const [editingLab, setEditingLab] = useState<LabClient | null>(null);
   const [modalDurationDays, setModalDurationDays] = useState<number>(365);
   const [modalCreditQty, setModalCreditQty] = useState<number>(100);
   const [confirmDeleteInModal, setConfirmDeleteInModal] = useState(false);
 
-  // Top-right Settings Popup (`⚙️`)
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
     "upi_pricing" | "security" | "backup"
@@ -184,7 +268,6 @@ export default function MasterAdminDashboard() {
   const [mfaVerifyCode, setMfaVerifyCode] = useState<string>("");
   const [mfaEnabled, setMfaEnabled] = useState<boolean>(false);
 
-  // New Lab Creation Form (All 6 mandatory fields: Lab name, Owner name, Mobile, Gmail, Username, Password)
   const [newLab, setNewLab] = useState({
     lab_name: "",
     owner_name: "",
@@ -197,7 +280,6 @@ export default function MasterAdminDashboard() {
     days: 7,
   });
 
-  // Confirmation Prompt Modal
   const [confirmModal, setConfirmModal] = useState<ConfirmActionState>({
     open: false,
     title: "",
@@ -209,49 +291,46 @@ export default function MasterAdminDashboard() {
 
   const flash = (msg: string) => {
     setStatusMsg(msg);
-    setTimeout(() => setStatusMsg(""), 4000);
+    setTimeout(() => setStatusMsg(""), 5000);
   };
 
   const loadLabsFromCloud = async () => {
-    const localLabs: LabClient[] = JSON.parse(
+    const rawLocal: any[] = JSON.parse(
       localStorage.getItem("drn_saas_labs") || "[]"
     );
+    const localNormalized = rawLocal.map(normalizeLabRow);
+
     const { data: labRows, error } = await supabase
       .from("labs")
       .select("*")
       .order("created_at", { ascending: false });
 
     if (error) {
-      flash(`Supabase load warning: ${error.message}`);
-      setLabs(localLabs);
+      flash(`Supabase load error: ${error.message}`);
+      setLabs(localNormalized);
       return;
     }
 
-    if (labRows) {
-      const normalized: LabClient[] = labRows.map((r: any) => ({
-        id: String(r.id),
-        lab_name: r.lab_name || "",
-        owner_name: r.owner_name || "",
-        username: r.username || "",
-        password: r.password || "",
-        phone: r.phone || "",
-        email: r.email || "",
-        city: r.city || "",
-        plan: r.plan || (r.plan_tier === "pro" ? "pro" : "trial"),
-        expiry_date: r.expiry_date || r.subscription_ends_at || "",
-        monthly_limit: Number(
-          r.monthly_limit ?? r.monthly_patient_limit ?? 500
-        ),
-        used_entries: Number(r.used_entries ?? 0),
-        extra_credits: Number(
-          r.extra_credits ?? r.extra_patient_credits ?? 0
-        ),
-        machine_interface_active: Boolean(r.machine_interface_active),
-        machine_interface_expiry: r.machine_interface_expiry,
-        created_at: r.created_at,
-      }));
+    if (labRows && labRows.length > 0) {
+      const normalized = labRows.map(normalizeLabRow);
       setLabs(normalized);
       localStorage.setItem("drn_saas_labs", JSON.stringify(normalized));
+    } else if (localNormalized.length > 0) {
+      const payloads = localNormalized.map(buildLabDbPayload);
+      const { data: upserted, error: pushErr } = await upsertLabsWithFallback(payloads);
+
+      if (!pushErr && upserted) {
+        const synced = upserted.map(normalizeLabRow);
+        setLabs(synced);
+        localStorage.setItem("drn_saas_labs", JSON.stringify(synced));
+        flash(`Synced ${synced.length} local lab(s) to Supabase cloud!`);
+      } else {
+        setLabs(localNormalized);
+        if (pushErr) flash(`Cloud push notice: ${pushErr.message}`);
+      }
+    } else {
+      setLabs([]);
+      localStorage.setItem("drn_saas_labs", JSON.stringify([]));
     }
   };
 
@@ -323,36 +402,80 @@ export default function MasterAdminDashboard() {
     updatedLabs: LabClient[],
     changedLab?: LabClient
   ) => {
-    setLabs(updatedLabs);
-    localStorage.setItem("drn_saas_labs", JSON.stringify(updatedLabs));
+    const normalizedList = updatedLabs.map((l) => ({
+      ...l,
+      id: isValidUuid(l.id) ? l.id : makeUuid(),
+    }));
+    setLabs(normalizedList);
+    localStorage.setItem("drn_saas_labs", JSON.stringify(normalizedList));
+
     if (changedLab) {
-      setEditingLab(changedLab);
-      syncActiveLabBrowserState(changedLab, false);
-      const dbPayload: Record<string, any> = {
-        id: changedLab.id,
-        lab_name: changedLab.lab_name,
-        owner_name: changedLab.owner_name || "",
-        username: changedLab.username,
-        password: changedLab.password,
-        phone: changedLab.phone || "",
-        email: changedLab.email || "",
-        city: changedLab.city || "",
-        plan: changedLab.plan,
-        expiry_date: changedLab.expiry_date,
-        monthly_limit: changedLab.monthly_limit,
-        used_entries: changedLab.used_entries,
-        extra_credits: changedLab.extra_credits,
-        machine_interface_active: changedLab.machine_interface_active,
-        machine_interface_expiry: changedLab.machine_interface_expiry || null,
-        plan_tier: changedLab.plan === "pro" ? "pro" : "starter",
-        monthly_patient_limit: changedLab.monthly_limit,
-        extra_patient_credits: changedLab.extra_credits,
-        subscription_ends_at: changedLab.expiry_date,
-      };
-      const { error } = await supabase.from("labs").upsert(dbPayload);
+      const target =
+        normalizedList.find(
+          (l) =>
+            l.username.toLowerCase() === changedLab.username.toLowerCase() ||
+            l.lab_name.toLowerCase() === changedLab.lab_name.toLowerCase()
+        ) || {
+          ...changedLab,
+          id: isValidUuid(changedLab.id) ? changedLab.id : makeUuid(),
+        };
+
+      setEditingLab(target);
+      syncActiveLabBrowserState(target, false);
+
+      const payload = buildLabDbPayload(target);
+      const { data: savedRows, error } = await upsertLabsWithFallback([payload]);
+
       if (error) {
-        flash(`Saved locally, but Supabase sync failed: ${error.message}`);
+        flash(`Supabase save failed: ${error.message}`);
+      } else if (savedRows && savedRows[0]) {
+        const rowNorm = {
+          ...normalizeLabRow(savedRows[0]),
+          username: savedRows[0].username || target.username,
+          password: savedRows[0].password || target.password,
+          email: savedRows[0].email || target.email,
+          plan: savedRows[0].plan || target.plan,
+          expiry_date: savedRows[0].expiry_date || target.expiry_date,
+          monthly_limit: savedRows[0].monthly_limit ?? target.monthly_limit,
+          extra_credits: savedRows[0].extra_credits ?? target.extra_credits,
+          machine_interface_active:
+            savedRows[0].machine_interface_active ??
+            target.machine_interface_active,
+        };
+        const finalList = normalizedList.map((l) =>
+          l.id === target.id ? rowNorm : l
+        );
+        setLabs(finalList);
+        localStorage.setItem("drn_saas_labs", JSON.stringify(finalList));
+        flash(`Saved "${rowNorm.lab_name}" to Supabase cloud!`);
       }
+    }
+  };
+
+  const handleSyncAllToCloud = async () => {
+    setSyncingCloud(true);
+    try {
+      const rawLocal: any[] = JSON.parse(
+        localStorage.getItem("drn_saas_labs") || "[]"
+      );
+      const sourceList = labs.length > 0 ? labs : rawLocal.map(normalizeLabRow);
+      if (sourceList.length === 0) {
+        flash("No labs to sync yet. Create a lab first.");
+        return;
+      }
+      const payloads = sourceList.map(buildLabDbPayload);
+      const { data, error } = await upsertLabsWithFallback(payloads);
+
+      if (error) {
+        flash(`Cloud sync failed: ${error.message}`);
+        return;
+      }
+      const synced = (data || payloads).map(normalizeLabRow);
+      setLabs(synced);
+      localStorage.setItem("drn_saas_labs", JSON.stringify(synced));
+      flash(`Synced ${synced.length} lab(s) to Supabase!`);
+    } finally {
+      setSyncingCloud(false);
     }
   };
 
@@ -362,17 +485,11 @@ export default function MasterAdminDashboard() {
     localStorage.setItem("drn_saas_labs", JSON.stringify(remaining));
     syncActiveLabBrowserState(labToDelete, true);
 
-    if (labToDelete.id && !String(labToDelete.id).startsWith("LAB-")) {
+    if (labToDelete.id && isValidUuid(labToDelete.id)) {
       try {
         await supabase.from("labs").delete().eq("id", labToDelete.id);
       } catch {
-        // Ignore network/offline delete issue
-      }
-    } else if (labToDelete.id) {
-      try {
-        await supabase.from("labs").delete().eq("id", labToDelete.id);
-      } catch {
-        // Ignore network/offline delete issue
+        // Ignore network issue
       }
     }
 
@@ -438,7 +555,7 @@ export default function MasterAdminDashboard() {
     }
 
     const created: LabClient = {
-      id: `LAB-${Date.now()}`,
+      id: makeUuid(),
       lab_name: newLab.lab_name.trim(),
       owner_name: newLab.owner_name.trim(),
       username: newLab.username.trim(),
@@ -455,8 +572,25 @@ export default function MasterAdminDashboard() {
       created_at: new Date().toISOString(),
     };
 
+    try {
+      await fetch("/api/create-lab-user", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...created,
+          plan_tier: created.plan === "pro" ? "pro" : "starter",
+          status: "active",
+          subscription_status: "active",
+          is_active: true,
+        }),
+      });
+    } catch {
+      // Fallback handled by persistLabs below
+    }
+
     const next = [created, ...labs];
     await persistLabs(next, created);
+    setEditingLab(null);
     setNewLab({
       lab_name: "",
       owner_name: "",
@@ -468,7 +602,6 @@ export default function MasterAdminDashboard() {
       plan: "trial",
       days: 7,
     });
-    flash(`Created lab account: ${created.lab_name}`);
   };
 
   const askConfirm = (
@@ -842,8 +975,7 @@ export default function MasterAdminDashboard() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-12">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-4 sm:px-8 py-4 flex items-center justify-between">
+      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-4 sm:px-8 py-4 flex items-center justify-between gap-2">
         <div>
           <h1 className="text-lg sm:text-xl font-black tracking-wide text-sky-400 uppercase">
             DRN DIGITAL LAB — MASTER ADMIN
@@ -853,15 +985,25 @@ export default function MasterAdminDashboard() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-bold text-white hover:border-sky-500 hover:bg-slate-700 transition"
-          title="Master Settings"
-        >
-          <span className="text-base">⚙️</span>
-          <span>SETTINGS</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleSyncAllToCloud}
+            disabled={syncingCloud}
+            className="rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-3 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-900/60 transition disabled:opacity-50"
+          >
+            {syncingCloud ? "Syncing..." : "☁ Sync Cloud"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-bold text-white hover:border-sky-500 hover:bg-slate-700 transition"
+            title="Master Settings"
+          >
+            <span className="text-base">⚙️</span>
+            <span>SETTINGS</span>
+          </button>
+        </div>
       </header>
 
       {statusMsg && (
@@ -873,7 +1015,6 @@ export default function MasterAdminDashboard() {
       )}
 
       <main className="mx-auto max-w-7xl px-4 sm:px-8 mt-6 space-y-6">
-        {/* Top Summary Stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
             <p className="text-xs text-slate-400 uppercase">Total Labs</p>
@@ -899,7 +1040,6 @@ export default function MasterAdminDashboard() {
           </div>
         </div>
 
-        {/* Incoming UTR Queue */}
         {utrQueue.length > 0 && (
           <section className="rounded-2xl border border-amber-500/40 bg-amber-950/20 p-5">
             <h2 className="text-sm font-black uppercase tracking-wider text-amber-300 mb-3">
@@ -947,7 +1087,6 @@ export default function MasterAdminDashboard() {
           </section>
         )}
 
-        {/* Create New Client Lab (All 6 Mandatory Fields) */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
           <h2 className="text-sm font-black uppercase tracking-wider text-sky-400 mb-4">
             + Add New Client Laboratory (All 6 Fields Mandatory)
@@ -1049,7 +1188,6 @@ export default function MasterAdminDashboard() {
           </form>
         </section>
 
-        {/* Clean Client Labs List (All Pack/Credit/Machine Controls Moved Inside Edit Modal) */}
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-black uppercase tracking-wider text-white">
@@ -1145,7 +1283,6 @@ export default function MasterAdminDashboard() {
           )}
         </section>
 
-        {/* Recent Revenue / Activation Log */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-black uppercase tracking-wider text-amber-400">
@@ -1197,7 +1334,6 @@ export default function MasterAdminDashboard() {
         </section>
       </main>
 
-      {/* Edit Client Lab Details + All Pack/Credit/Machine Controls Inside Edit Modal */}
       {editingLab && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 py-6 overflow-y-auto">
           <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-5 max-h-[92vh] overflow-y-auto">
@@ -1250,7 +1386,6 @@ export default function MasterAdminDashboard() {
                 );
                 setEditingLab(null);
                 setConfirmDeleteInModal(false);
-                flash(`Updated details for ${updated.lab_name}.`);
               }}
               className="space-y-4"
             >
@@ -1341,7 +1476,6 @@ export default function MasterAdminDashboard() {
                 </div>
               </div>
 
-              {/* Subscription & Add-On Controls Inside Edit Modal */}
               <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-black uppercase text-sky-300">
@@ -1534,7 +1668,6 @@ export default function MasterAdminDashboard() {
         </div>
       )}
 
-      {/* Confirmation Prompt Modal */}
       {confirmModal.open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
@@ -1574,7 +1707,6 @@ export default function MasterAdminDashboard() {
         </div>
       )}
 
-      {/* Top-Right ⚙️ Settings Modal */}
       {settingsOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
           <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">

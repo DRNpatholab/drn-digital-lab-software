@@ -204,13 +204,13 @@ function buildInlineBarcodeHtml(textValue: string): string {
   if (dataUrl) {
     return `
       <div style="display:inline-block;text-align:center;margin-top:3px;background:#ffffff;">
-        <img src="${dataUrl}" alt="${escapeHtml(clean)}" style="display:block;margin:0 auto;height:22px;max-width:114px;object-fit:contain;" />
-        <div style="font-size:8.5px;font-weight:800;letter-spacing:0.5px;color:#000000;margin-top:1px;">${escapeHtml(clean)}</div>
+        <img src="${dataUrl}" alt="${escapeHtml(clean)}" style="display:block;margin:0 auto;height:20px;max-width:110px;object-fit:contain;" />
+        <div style="font-size:8px;font-weight:800;letter-spacing:0.4px;color:#020617;margin-top:1px;">${escapeHtml(clean)}</div>
       </div>
     `;
   }
 
-  return `<div style="font-size:8.5px;font-weight:800;color:#000000;margin-top:3px;">${escapeHtml(clean)}</div>`;
+  return `<div style="font-size:8px;font-weight:800;color:#020617;margin-top:3px;">${escapeHtml(clean)}</div>`;
 }
 
 function buildQrDataUrl(payload: string, size = 148): string {
@@ -266,14 +266,14 @@ function buildQrDataUrl(payload: string, size = 148): string {
   return canvas.toDataURL('image/png');
 }
 
-function buildInlineQrHtml(payload: string, size = 52): string {
+function buildInlineQrHtml(payload: string, size = 48): string {
   const dataUrl = buildQrDataUrl(payload, 148);
   if (dataUrl) {
     return `
-      <img src="${dataUrl}" alt="Verification QR" style="display:block;margin:0 auto;width:${size}px;height:${size}px;border:1.5px solid #0f172a;background:#ffffff;object-fit:contain;" />
+      <img src="${dataUrl}" alt="Verification QR" style="display:block;margin:0 auto;width:${size}px;height:${size}px;border:1.5px solid #020617;background:#ffffff;object-fit:contain;" />
     `;
   }
-  return `<div style="width:${size}px;height:${size}px;border:1.5px solid #0f172a;margin:0 auto;background:#ffffff;"></div>`;
+  return `<div style="width:${size}px;height:${size}px;border:1.5px solid #020617;margin:0 auto;background:#ffffff;"></div>`;
 }
 
 function getTestClinicalNoteText(test: BilledTestItem): string {
@@ -332,7 +332,7 @@ function getTestClinicalNoteHtml(test: BilledTestItem): string {
   if (!noteText) return '';
 
   return `
-    <div style="margin-top:6px;margin-bottom:12px;padding:6px 10px;background:#f8fafc;border-left:3px solid #334155;font-size:11px;line-height:1.42;color:#1e293b;">
+    <div style="margin-top:4px;margin-bottom:8px;padding:5px 8px;background:#f8fafc;border-left:3px solid #334155;font-size:10px;line-height:1.38;color:#1e293b;">
       ${escapeHtml(noteText)}
     </div>
   `;
@@ -501,11 +501,11 @@ async function buildDirectPdfBlob(
         if (labAddr) {
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(8.5);
-          doc.setTextColor(15, 23, 42);
+          doc.setTextColor(2, 6, 23);
           doc.text(labAddr, textStartX, y + 10.5);
         }
 
-        doc.setDrawColor(15, 23, 42);
+        doc.setDrawColor(2, 6, 23);
         doc.setLineWidth(0.5);
         doc.line(marginX, y + 15, pageW - marginX, y + 15);
         y += 18;
@@ -513,9 +513,9 @@ async function buildDirectPdfBlob(
         y = 50.8;
       }
 
-      const boxH = 22;
+      const boxH = 20;
       doc.setFillColor(248, 250, 252);
-      doc.setDrawColor(15, 23, 42);
+      doc.setDrawColor(2, 6, 23);
       doc.setLineWidth(0.35);
       doc.rect(marginX, y, contentW, boxH, 'FD');
 
@@ -525,14 +525,14 @@ async function buildDirectPdfBlob(
         x: number,
         baselineY: number
       ) => {
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.2);
-        doc.setTextColor(71, 85, 105);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(2, 6, 23);
         doc.text(label, x, baselineY);
         const labelW = doc.getTextWidth(label);
 
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(11.2);
+        doc.setFontSize(9.5);
         doc.setTextColor(2, 6, 23);
         doc.text(value, x + labelW + 1.5, baselineY);
       };
@@ -541,68 +541,68 @@ async function buildDirectPdfBlob(
         'PATIENT NAME:',
         `${patient.title} ${patient.patient_name}`.toUpperCase(),
         marginX + 3,
-        y + 5.5
+        y + 5.2
       );
       drawLabeledValue(
         'REG / LAB ID:',
         `${patient.reg_no}`.toUpperCase(),
         marginX + 86,
-        y + 5.5
+        y + 5.2
       );
 
       drawLabeledValue(
         'AGE / GENDER:',
         `${patient.age} ${patient.age_unit} / ${patient.gender}`.toUpperCase(),
         marginX + 3,
-        y + 11.5
+        y + 10.6
       );
       drawLabeledValue(
         'SAMPLE COLLECTION:',
         `${sampleCollectionDateTime}`.toUpperCase(),
         marginX + 86,
-        y + 11.5
+        y + 10.6
       );
 
       drawLabeledValue(
         'REFERRED BY:',
         `${patient.referring_doctor || 'SELF'}`.toUpperCase(),
         marginX + 3,
-        y + 17.5
+        y + 16.0
       );
       drawLabeledValue(
         'REPORT DATE:',
         `${reportDateTime}`.toUpperCase(),
         marginX + 86,
-        y + 17.5
+        y + 16.0
       );
 
       if (qrDataUrl) {
         try {
-          doc.addImage(qrDataUrl, 'PNG', pageW - marginX - 28, y + 2, 12.5, 12.5);
+          doc.addImage(qrDataUrl, 'PNG', pageW - marginX - 27, y + 1.8, 11.5, 11.5);
         } catch {
           // Ignore
         }
       }
       if (barcodeDataUrl) {
         try {
-          doc.addImage(barcodeDataUrl, 'PNG', pageW - marginX - 30, y + 15.6, 22, 4.5);
+          doc.addImage(barcodeDataUrl, 'PNG', pageW - marginX - 29, y + 14.3, 21, 4.2);
         } catch {
           // Ignore
         }
       }
 
-      y += boxH + 3;
+      y += boxH + 2.5;
 
       doc.setFillColor(226, 232, 240);
-      doc.rect(marginX, y, contentW, 6.5, 'F');
+      doc.rect(marginX, y, contentW, 6, 'F');
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
+      doc.setFontSize(8);
       doc.setTextColor(2, 6, 23);
-      doc.text('TEST / PARAMETER', marginX + 2, y + 4.3);
-      doc.text('RESULT', marginX + 74, y + 4.3);
-      doc.text('FLAG', marginX + 108, y + 4.3);
-      doc.text('UNIT', marginX + 122, y + 4.3);
-      doc.text('REFERENCE INTERVAL', marginX + 146, y + 4.3);
+      doc.text('TEST / PARAMETER', marginX + 2, y + 4);
+      doc.text('RESULT', marginX + 74, y + 4);
+      doc.text('FLAG', marginX + 108, y + 4);
+      doc.text('UNIT', marginX + 122, y + 4);
+      doc.text('REFERENCE INTERVAL', marginX + 146, y + 4);
 
       const footerY = pageH - 15.5;
       if (withLetterhead) {
@@ -610,12 +610,12 @@ async function buildDirectPdfBlob(
         doc.setDrawColor(148, 163, 184);
         doc.rect(marginX, footerY, contentW, 9.5, 'FD');
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(15.5);
+        doc.setFontSize(14);
         doc.setTextColor(29, 78, 216);
-        doc.text(`MOBILE: ${mobileText}`, marginX + 3, footerY + 6.5);
+        doc.text(`MOBILE: ${mobileText}`, marginX + 3, footerY + 6.3);
 
         doc.setFontSize(8);
-        doc.setTextColor(15, 23, 42);
+        doc.setTextColor(2, 6, 23);
         doc.text(
           `MON-SAT: ${monSatText} | SUN: ${sunText} (${pageNum}/${totalPagesCount})`,
           pageW - marginX - 3,
@@ -634,7 +634,7 @@ async function buildDirectPdfBlob(
         });
       }
 
-      return y + 9;
+      return y + 8.2;
     };
 
     const bottomLimitY = pageH - 29;
@@ -643,17 +643,17 @@ async function buildDirectPdfBlob(
     for (const it of items) {
       const h =
         it.type === 'dept'
-          ? 8
+          ? 7.2
           : it.type === 'panel'
-          ? 7
+          ? 6.4
           : it.type === 'note'
-          ? 13
+          ? 12
           : it.prev
-          ? 9.5
-          : 6.5;
+          ? 8.8
+          : 5.8;
       if (simY + h > bottomLimitY) {
         simPage++;
-        simY = (withLetterhead ? 49 : 82.8) + h;
+        simY = (withLetterhead ? 46.5 : 80.3) + h;
       } else {
         simY += h;
       }
@@ -671,92 +671,92 @@ async function buildDirectPdfBlob(
 
     for (const it of items) {
       if (it.type === 'dept') {
-        if (y + 8 > bottomLimitY) startNewPage();
+        if (y + 7.2 > bottomLimitY) startNewPage();
         doc.setFillColor(203, 213, 225);
-        doc.rect(marginX, y, contentW, 6.2, 'F');
+        doc.rect(marginX, y, contentW, 5.6, 'F');
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.5);
+        doc.setFontSize(8);
         doc.setTextColor(2, 6, 23);
-        doc.text(it.text, marginX + 2.5, y + 4.2);
-        y += 8.2;
-      } else if (it.type === 'panel') {
-        if (y + 7 > bottomLimitY) startNewPage();
-        doc.setFillColor(226, 232, 240);
-        doc.rect(marginX, y, contentW, 5.8, 'F');
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.5);
-        doc.setTextColor(2, 6, 23);
-        doc.text(it.text, marginX + 3, y + 4);
+        doc.text(it.text, marginX + 2.5, y + 3.8);
         y += 7.2;
+      } else if (it.type === 'panel') {
+        if (y + 6.4 > bottomLimitY) startNewPage();
+        doc.setFillColor(226, 232, 240);
+        doc.rect(marginX, y, contentW, 5.2, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        doc.setTextColor(2, 6, 23);
+        doc.text(it.text, marginX + 3, y + 3.6);
+        y += 6.4;
       } else if (it.type === 'param') {
-        const rowH = it.prev ? 9.5 : 6.4;
+        const rowH = it.prev ? 8.8 : 5.8;
         if (y + rowH > bottomLimitY) startNewPage();
 
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.6);
-        doc.setTextColor(2, 6, 23);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8);
+        doc.setTextColor(15, 23, 42);
         const nameLines = doc.splitTextToSize(it.name, 69);
-        doc.text(nameLines[0] || '', marginX + 2, y + 4.2);
+        doc.text(nameLines[0] || '', marginX + 2, y + 3.9);
 
         if (it.flag) {
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(11.4);
-          doc.setTextColor(2, 6, 23);
+          doc.setFontSize(9.5);
+          doc.setTextColor(153, 27, 27);
         } else {
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(9.2);
-          doc.setTextColor(2, 6, 23);
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(8);
+          doc.setTextColor(30, 41, 59);
         }
-        doc.text(it.val, marginX + 74, y + 4.2);
+        doc.text(it.val, marginX + 74, y + 3.9);
 
         if (it.prev) {
           doc.setFont('helvetica', 'normal');
-          doc.setFontSize(7);
+          doc.setFontSize(6.8);
           doc.setTextColor(71, 85, 105);
-          doc.text(it.prev, marginX + 74, y + 8);
+          doc.text(it.prev, marginX + 74, y + 7.4);
         }
 
         if (it.flag) {
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(10.5);
+          doc.setFontSize(9);
           doc.setTextColor(220, 38, 38);
-          doc.text(it.flag, marginX + 109, y + 4.2);
+          doc.text(it.flag, marginX + 109, y + 3.9);
         }
 
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.8);
-        doc.setTextColor(2, 6, 23);
-        doc.text(it.unit, marginX + 122, y + 4.2);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8);
+        doc.setTextColor(30, 41, 59);
+        doc.text(it.unit, marginX + 122, y + 3.9);
         const refLines = doc.splitTextToSize(it.ref, 43);
-        doc.text(refLines[0] || '', marginX + 146, y + 4.2);
+        doc.text(refLines[0] || '', marginX + 146, y + 3.9);
 
         doc.setDrawColor(203, 213, 225);
         doc.setLineWidth(0.2);
-        doc.line(marginX, y + rowH - 0.5, pageW - marginX, y + rowH - 0.5);
+        doc.line(marginX, y + rowH - 0.4, pageW - marginX, y + rowH - 0.4);
         y += rowH;
       } else if (it.type === 'note') {
         const wrappedNote = doc.splitTextToSize(it.text, contentW - 6);
-        const noteH = wrappedNote.length * 3.8 + 4;
+        const noteH = wrappedNote.length * 3.5 + 3.5;
         if (y + noteH > bottomLimitY) startNewPage();
         doc.setFillColor(248, 250, 252);
         doc.rect(marginX, y + 0.5, contentW, noteH, 'F');
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.8);
+        doc.setFontSize(7.4);
         doc.setTextColor(30, 41, 59);
-        doc.text(wrappedNote, marginX + 3, y + 4);
-        y += noteH + 3.5;
+        doc.text(wrappedNote, marginX + 3, y + 3.8);
+        y += noteH + 3;
       }
     }
 
     if (y + 24 > bottomLimitY) startNewPage();
     y += 4;
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
+    doc.setFontSize(8.5);
     doc.setTextColor(2, 6, 23);
     doc.text('- END OF REPORT -', pageW / 2, y + 3, { align: 'center' });
 
     y += 14;
-    doc.setDrawColor(15, 23, 42);
+    doc.setDrawColor(2, 6, 23);
     doc.line(marginX + 8, y, marginX + 68, y);
     doc.line(pageW - marginX - 68, y, pageW - marginX - 8, y);
     doc.setFontSize(8);
@@ -788,22 +788,22 @@ function buildLetterheadHeaderHtml(lab: LabBrandingConfig, withLetterhead: boole
   const chosenColor = lab.lab_name_color || '#1e3a8a';
 
   const logoHtml = lab.logo_url
-    ? `<img src="${lab.logo_url}" alt="Lab Logo" style="height:48px;width:48px;object-fit:contain;margin-right:10px;flex-shrink:0;" />`
+    ? `<img src="${lab.logo_url}" alt="Lab Logo" style="height:46px;width:46px;object-fit:contain;margin-right:10px;flex-shrink:0;" />`
     : '';
 
   const isoHtml = lab.iso_logo_url
-    ? `<img src="${lab.iso_logo_url}" alt="ISO / Certificate Logo" style="height:42px;max-width:74px;object-fit:contain;margin-left:8px;flex-shrink:0;" />`
+    ? `<img src="${lab.iso_logo_url}" alt="ISO / Certificate Logo" style="height:40px;max-width:72px;object-fit:contain;margin-left:8px;flex-shrink:0;" />`
     : '';
 
   return `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:2px solid #0f172a;padding-bottom:5px;margin-bottom:6px;background:#ffffff;width:100%;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:2px solid #020617;padding-bottom:5px;margin-bottom:6px;background:#ffffff;width:100%;">
       <div style="display:flex;align-items:center;min-width:0;flex:1;">
         ${logoHtml}
         <div style="min-width:0;">
-          <div style="font-family:${chosenFont};font-size:19.5px;font-weight:900;letter-spacing:0.4px;line-height:1.15;color:${chosenColor};">
+          <div style="font-family:${chosenFont};font-size:19px;font-weight:900;letter-spacing:0.4px;line-height:1.15;color:${chosenColor};">
             ${displayName}
           </div>
-          <div style="font-size:10px;font-weight:800;color:#0f172a;margin-top:2px;line-height:1.25;">
+          <div style="font-size:9.5px;font-weight:800;color:#020617;margin-top:2px;line-height:1.25;">
             ${upperText(lab.address || '')}
           </div>
         </div>
@@ -832,7 +832,7 @@ function buildPageFooterHtml(
 
   if (!withLetterhead) {
     return `
-      <div style="width:100%;border-top:1px solid #cbd5e1;padding-top:5px;font-size:10px;font-weight:700;color:#334155;display:flex;justify-content:space-between;background:#ffffff;">
+      <div style="width:100%;border-top:1px solid #cbd5e1;padding-top:5px;font-size:9.5px;font-weight:700;color:#334155;display:flex;justify-content:space-between;background:#ffffff;">
         <span>${upperText(lab.print_lab_name || lab.lab_name)} • ${reportStamp}</span>
         <span>PAGE ${pageIndex + 1} OF ${totalPages}</span>
       </div>
@@ -840,11 +840,11 @@ function buildPageFooterHtml(
   }
 
   return `
-    <div style="width:100%;min-height:42px;background:#f1f5f9;border:1px solid #cbd5e1;border-top:2px solid #2563eb;color:#0f172a;border-radius:6px;padding:4px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:800;">
-      <div style="white-space:nowrap;font-size:20px;font-weight:900;line-height:1.1;">
+    <div style="width:100%;min-height:40px;background:#f1f5f9;border:1px solid #cbd5e1;border-top:2px solid #2563eb;color:#020617;border-radius:6px;padding:4px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:800;">
+      <div style="white-space:nowrap;font-size:18px;font-weight:900;line-height:1.1;">
         MOBILE: <span style="color:#1d4ed8;">${mobileText}</span>
       </div>
-      <div style="text-align:right;line-height:1.25;font-size:10px;">
+      <div style="text-align:right;line-height:1.25;font-size:9.5px;">
         <span>MON - SAT: <span style="color:#020617;">${monSatText}</span> &nbsp;|&nbsp; SUNDAY: <span style="color:#15803d;">${sunText}</span></span>
         <span style="margin-left:10px;color:#334155;">(${pageIndex + 1}/${totalPages})</span>
       </div>
@@ -874,7 +874,7 @@ export function buildA4ReportHtml(
   );
 
   const qrPayload = `REG:${patient.reg_no}|NAME:${patient.title} ${patient.patient_name}|DATE:${patient.visit_date}|LAB:${lab.print_lab_name || lab.lab_name}`;
-  const qrHtml = buildInlineQrHtml(qrPayload, 52);
+  const qrHtml = buildInlineQrHtml(qrPayload, 48);
   const barcodeHtml = buildInlineBarcodeHtml(patient.reg_no);
 
   const deptGroups: Record<string, BilledTestItem[]> = {};
@@ -888,9 +888,9 @@ export function buildA4ReportHtml(
   Object.entries(deptGroups).forEach(([deptName, tests], deptIdx) => {
     entries.push({
       kind: 'dept',
-      weight: deptIdx === 0 ? 1.15 : 1.55,
+      weight: deptIdx === 0 ? 1.05 : 1.45,
       html: `
-        <div style="margin-top:${deptIdx === 0 ? '4px' : '12px'};margin-bottom:5px;background:#cbd5e1;color:#020617;font-weight:900;font-size:12px;padding:5.5px 10px;border-left:4px solid #0f172a;text-transform:uppercase;">
+        <div style="margin-top:${deptIdx === 0 ? '3px' : '10px'};margin-bottom:4px;background:#cbd5e1;color:#020617;font-weight:800;font-size:10.5px;padding:4px 8px;border-left:4px solid #020617;text-transform:uppercase;">
           DEPARTMENT OF ${upperText(deptName)}
         </div>
       `,
@@ -902,9 +902,9 @@ export function buildA4ReportHtml(
       if (test.parameters.length > 1) {
         entries.push({
           kind: 'panel',
-          weight: testIdx === 0 ? 1.05 : 1.45,
+          weight: testIdx === 0 ? 0.95 : 1.35,
           html: `
-            <div style="margin-top:${testIdx === 0 ? '3px' : '10px'};margin-bottom:3px;padding:5px 8px;font-weight:900;font-size:12px;color:#020617;background:#e2e8f0;border-bottom:1.5px solid #475569;">
+            <div style="margin-top:${testIdx === 0 ? '2px' : '8px'};margin-bottom:2px;padding:3.5px 8px;font-weight:800;font-size:10px;color:#020617;background:#e2e8f0;border-bottom:1px solid #475569;">
               ${upperText(test.name)}
             </div>
           `,
@@ -912,8 +912,8 @@ export function buildA4ReportHtml(
       } else if (testIdx > 0) {
         entries.push({
           kind: 'spacer',
-          weight: 0.4,
-          html: `<div style="height:6px;"></div>`,
+          weight: 0.35,
+          html: `<div style="height:4px;"></div>`,
         });
       }
 
@@ -935,32 +935,32 @@ export function buildA4ReportHtml(
 
         const prevVal = previousResults?.[param.id];
         const prevBadge = prevVal
-          ? `<span style="display:block;font-size:9.5px;color:#475569;font-weight:600;margin-top:1px;">PREV: ${upperText(prevVal)}</span>`
+          ? `<span style="display:block;font-size:8.5px;color:#475569;font-weight:400;margin-top:1px;">PREV: ${upperText(prevVal)}</span>`
           : '';
 
-        const resultFontSize = isHighOrLow ? '15.5px' : '12.5px';
-        const resultFontWeight = isHighOrLow ? '900' : '800';
-        const resultColor = '#020617';
+        const resultFontSize = isHighOrLow ? '11.5px' : '10px';
+        const resultFontWeight = isHighOrLow ? '900' : '400';
+        const resultColor = isHighOrLow ? '#7f1d1d' : '#1e293b';
 
         entries.push({
           kind: 'param',
-          weight: prevVal ? 1.4 : 1.05,
+          weight: prevVal ? 1.3 : 0.95,
           html: `
-            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:6px;padding:6px 8px;border-bottom:1px solid #cbd5e1;font-size:12px;line-height:1.36;">
-              <div style="width:36%;padding-left:${test.parameters.length > 1 ? '12px' : '0px'};font-weight:800;color:#020617;word-break:break-word;">
+            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:6px;padding:4px 8px;border-bottom:1px solid #e2e8f0;font-size:10px;line-height:1.32;">
+              <div style="width:36%;padding-left:${test.parameters.length > 1 ? '10px' : '0px'};font-weight:500;color:#0f172a;word-break:break-word;">
                 ${upperText(param.name)}
               </div>
               <div style="width:18%;font-size:${resultFontSize};font-weight:${resultFontWeight};color:${resultColor};word-break:break-word;">
                 ${upperText(val || 'PENDING')}
                 ${prevBadge}
               </div>
-              <div style="width:9%;font-size:14px;font-weight:900;color:#dc2626;text-align:center;">
+              <div style="width:9%;font-size:10.5px;font-weight:900;color:#dc2626;text-align:center;">
                 ${flagLabel}
               </div>
-              <div style="width:14%;font-size:12.5px;font-weight:800;color:#020617;">
+              <div style="width:14%;font-size:10px;font-weight:400;color:#1e293b;">
                 ${escapeHtml(param.unit)}
               </div>
-              <div style="width:23%;font-size:12px;font-weight:800;color:#020617;word-break:break-word;">
+              <div style="width:23%;font-size:10px;font-weight:400;color:#1e293b;word-break:break-word;">
                 ${escapeHtml(param.referenceText)}
               </div>
             </div>
@@ -971,14 +971,14 @@ export function buildA4ReportHtml(
       if (testNoteHtml) {
         entries.push({
           kind: 'note',
-          weight: 2.0,
+          weight: 1.8,
           html: testNoteHtml,
         });
       }
     });
   });
 
-  const MAX_PAGE_WEIGHT = 22.0;
+  const MAX_PAGE_WEIGHT = 23.5;
   const pages: ReportRenderEntry[][] = [];
   let currentPage: ReportRenderEntry[] = [];
   let currentWeight = 0;
@@ -1026,47 +1026,47 @@ export function buildA4ReportHtml(
       <div style="text-align:center;min-width:140px;background:transparent;">
         ${
           s.sig
-            ? `<div style="height:38px;display:flex;align-items:flex-end;justify-content:center;background:transparent;margin-bottom:3px;">
-                <img src="${s.sig}" alt="${upperText(s.role)}" style="max-height:36px;max-width:130px;object-fit:contain;background:transparent;" />
+            ? `<div style="height:36px;display:flex;align-items:flex-end;justify-content:center;background:transparent;margin-bottom:3px;">
+                <img src="${s.sig}" alt="${upperText(s.role)}" style="max-height:34px;max-width:128px;object-fit:contain;background:transparent;" />
               </div>`
-            : `<div style="height:38px;"></div>`
+            : `<div style="height:36px;"></div>`
         }
-        <div style="border-top:1px solid #0f172a;padding-top:3px;font-size:11px;font-weight:900;color:#020617;">
+        <div style="border-top:1px solid #020617;padding-top:3px;font-size:10px;font-weight:800;color:#020617;">
           ${upperText(s.name || 'AUTHORIZED SIGNATORY')}
         </div>
-        <div style="font-size:9.5px;font-weight:700;color:#334155;">${upperText(s.role)}</div>
+        <div style="font-size:9px;font-weight:600;color:#334155;">${upperText(s.role)}</div>
       </div>
     `
     )
     .join('');
 
   const patientDetailsBoxHtml = `
-    <div style="border:1.5px solid #0f172a;border-radius:6px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;background:#f8fafc;gap:8px;width:100%;margin-bottom:6px;">
-      <table style="width:76%;font-size:10.5px;line-height:1.42;border-collapse:collapse;">
+    <div style="border:1.5px solid #020617;border-radius:6px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;background:#f8fafc;gap:8px;width:100%;margin-bottom:6px;">
+      <table style="width:78%;font-size:11.5px;line-height:1.4;border-collapse:collapse;color:#020617;">
         <tr>
-          <td style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">PATIENT NAME:</span> <strong style="font-size:14.5px;font-weight:900;color:#020617;">${upperText(patient.title)} ${upperText(patient.patient_name)}</strong></td>
-          <td style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">REG / LAB ID:</span> <strong style="font-size:14.5px;font-weight:900;color:#020617;">${upperText(patient.reg_no)}</strong></td>
+          <td style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">PATIENT NAME:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${upperText(patient.title)} ${upperText(patient.patient_name)}</strong></td>
+          <td style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">REG / LAB ID:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${upperText(patient.reg_no)}</strong></td>
         </tr>
         <tr>
-          <td style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">AGE / GENDER:</span> <strong style="font-size:14.5px;font-weight:900;color:#020617;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</strong></td>
-          <td style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">SAMPLE COLLECTION DATE:</span> <strong style="font-size:13.5px;font-weight:900;color:#020617;">${sampleCollectionExact}</strong></td>
+          <td style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">AGE / GENDER:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</strong></td>
+          <td style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">SAMPLE COLLECTION DATE:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${sampleCollectionExact}</strong></td>
         </tr>
         <tr>
-          <td style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">REFERRED BY:</span> <strong style="font-size:14.5px;font-weight:900;color:#020617;">${upperText(patient.referring_doctor || 'SELF')}</strong></td>
-          <td style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">REPORT DATE:</span> <strong style="font-size:13.5px;font-weight:900;color:#020617;">${reportDateExact}</strong></td>
+          <td style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">REFERRED BY:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${upperText(patient.referring_doctor || 'SELF')}</strong></td>
+          <td style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">REPORT DATE:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${reportDateExact}</strong></td>
         </tr>
         ${
           patient.patient_type === 'B2B' && patient.b2b_partner_name
-            ? `<tr><td colspan="2" style="padding:2px 6px;"><span style="font-size:9.5px;font-weight:600;color:#475569;">B2B PARTNER:</span> <strong style="font-size:14.5px;font-weight:900;color:#020617;">${upperText(patient.b2b_partner_name)}</strong></td></tr>`
+            ? `<tr><td colspan="2" style="padding:2px 6px;"><span style="font-size:11.5px;font-weight:800;color:#020617;">B2B PARTNER:</span> <strong style="font-size:11.5px;font-weight:900;color:#020617;">${upperText(patient.b2b_partner_name)}</strong></td></tr>`
             : ''
         }
       </table>
-      <div style="text-align:center;flex-shrink:0;width:112px;">
+      <div style="text-align:center;flex-shrink:0;width:110px;">
         ${qrHtml}
         ${barcodeHtml}
       </div>
     </div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;font-size:11px;font-weight:900;color:#020617;background:#e2e8f0;border-top:1.5px solid #0f172a;border-bottom:1.5px solid #0f172a;margin-bottom:4px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;font-size:9.5px;font-weight:800;color:#020617;background:#e2e8f0;border-top:1.5px solid #020617;border-bottom:1.5px solid #020617;margin-bottom:3px;">
       <div style="width:36%;">TEST / PARAMETER</div>
       <div style="width:18%;">RESULT</div>
       <div style="width:9%;text-align:center;">FLAG</div>
@@ -1086,8 +1086,8 @@ export function buildA4ReportHtml(
 
       const endBlockHtml = isLastPage
         ? `
-          <div style="margin-top:12px;padding-top:4px;">
-            <div style="text-align:center;font-weight:900;font-size:11.5px;letter-spacing:1.2px;color:#020617;margin:6px 0 12px 0;">
+          <div style="margin-top:10px;padding-top:4px;">
+            <div style="text-align:center;font-weight:800;font-size:10px;letter-spacing:1px;color:#020617;margin:6px 0 10px 0;">
               - END OF REPORT -
             </div>
             <div style="display:flex;justify-content:space-around;align-items:flex-end;gap:16px;flex-wrap:wrap;background:#ffffff;">
