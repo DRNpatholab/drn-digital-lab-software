@@ -207,6 +207,54 @@ export default function MasterAdminDashboard() {
     onConfirm: () => {},
   });
 
+  const flash = (msg: string) => {
+    setStatusMsg(msg);
+    setTimeout(() => setStatusMsg(""), 4000);
+  };
+
+  const loadLabsFromCloud = async () => {
+    const localLabs: LabClient[] = JSON.parse(
+      localStorage.getItem("drn_saas_labs") || "[]"
+    );
+    const { data: labRows, error } = await supabase
+      .from("labs")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      flash(`Supabase load warning: ${error.message}`);
+      setLabs(localLabs);
+      return;
+    }
+
+    if (labRows) {
+      const normalized: LabClient[] = labRows.map((r: any) => ({
+        id: String(r.id),
+        lab_name: r.lab_name || "",
+        owner_name: r.owner_name || "",
+        username: r.username || "",
+        password: r.password || "",
+        phone: r.phone || "",
+        email: r.email || "",
+        city: r.city || "",
+        plan: r.plan || (r.plan_tier === "pro" ? "pro" : "trial"),
+        expiry_date: r.expiry_date || r.subscription_ends_at || "",
+        monthly_limit: Number(
+          r.monthly_limit ?? r.monthly_patient_limit ?? 500
+        ),
+        used_entries: Number(r.used_entries ?? 0),
+        extra_credits: Number(
+          r.extra_credits ?? r.extra_patient_credits ?? 0
+        ),
+        machine_interface_active: Boolean(r.machine_interface_active),
+        machine_interface_expiry: r.machine_interface_expiry,
+        created_at: r.created_at,
+      }));
+      setLabs(normalized);
+      localStorage.setItem("drn_saas_labs", JSON.stringify(normalized));
+    }
+  };
+
   useEffect(() => {
     if (typeof window === "undefined") return;
 
@@ -244,27 +292,7 @@ export default function MasterAdminDashboard() {
         localStorage.setItem("drn_master_config", JSON.stringify(merged));
       }
 
-      const localLabs: LabClient[] = JSON.parse(
-        localStorage.getItem("drn_saas_labs") || "[]"
-      );
-      const { data: labRows } = await supabase
-        .from("labs")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (labRows && labRows.length > 0) {
-        const mergedMap = new Map<string, LabClient>();
-        for (const l of localLabs) mergedMap.set(String(l.id), l);
-        for (const r of labRows) {
-          const existing = mergedMap.get(String(r.id));
-          mergedMap.set(String(r.id), { ...(existing || {}), ...r });
-        }
-        const combinedLabs = Array.from(mergedMap.values());
-        setLabs(combinedLabs);
-        localStorage.setItem("drn_saas_labs", JSON.stringify(combinedLabs));
-      } else {
-        setLabs(localLabs);
-      }
+      await loadLabsFromCloud();
 
       const localUtrs: UtrRequest[] = JSON.parse(
         localStorage.getItem("drn_utr_requests") || "[]"
@@ -291,28 +319,39 @@ export default function MasterAdminDashboard() {
     loadAll();
   }, [router]);
 
-  const flash = (msg: string) => {
-    setStatusMsg(msg);
-    setTimeout(() => setStatusMsg(""), 4000);
-  };
-
-  const persistLabs = async (updatedLabs: LabClient[], changedLab?: LabClient) => {
+  const persistLabs = async (
+    updatedLabs: LabClient[],
+    changedLab?: LabClient
+  ) => {
     setLabs(updatedLabs);
     localStorage.setItem("drn_saas_labs", JSON.stringify(updatedLabs));
     if (changedLab) {
       setEditingLab(changedLab);
       syncActiveLabBrowserState(changedLab, false);
       const dbPayload: Record<string, any> = {
-        ...changedLab,
+        id: changedLab.id,
+        lab_name: changedLab.lab_name,
+        owner_name: changedLab.owner_name || "",
+        username: changedLab.username,
+        password: changedLab.password,
+        phone: changedLab.phone || "",
+        email: changedLab.email || "",
+        city: changedLab.city || "",
+        plan: changedLab.plan,
+        expiry_date: changedLab.expiry_date,
+        monthly_limit: changedLab.monthly_limit,
+        used_entries: changedLab.used_entries,
+        extra_credits: changedLab.extra_credits,
+        machine_interface_active: changedLab.machine_interface_active,
+        machine_interface_expiry: changedLab.machine_interface_expiry || null,
         plan_tier: changedLab.plan === "pro" ? "pro" : "starter",
         monthly_patient_limit: changedLab.monthly_limit,
         extra_patient_credits: changedLab.extra_credits,
         subscription_ends_at: changedLab.expiry_date,
       };
-      try {
-        await supabase.from("labs").upsert(dbPayload);
-      } catch {
-        await supabase.from("labs").upsert(changedLab);
+      const { error } = await supabase.from("labs").upsert(dbPayload);
+      if (error) {
+        flash(`Saved locally, but Supabase sync failed: ${error.message}`);
       }
     }
   };
@@ -324,6 +363,12 @@ export default function MasterAdminDashboard() {
     syncActiveLabBrowserState(labToDelete, true);
 
     if (labToDelete.id && !String(labToDelete.id).startsWith("LAB-")) {
+      try {
+        await supabase.from("labs").delete().eq("id", labToDelete.id);
+      } catch {
+        // Ignore network/offline delete issue
+      }
+    } else if (labToDelete.id) {
       try {
         await supabase.from("labs").delete().eq("id", labToDelete.id);
       } catch {
