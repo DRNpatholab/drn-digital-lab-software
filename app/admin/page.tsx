@@ -1,4 +1,4 @@
- "use client";
+"use client";
 
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -203,7 +203,6 @@ function buildLabDbPayload(lab: LabClient): Record<string, any> {
     username: lab.username,
     password: lab.password,
     phone: lab.phone || "",
-    email: lab.email || "",
     plan: lab.plan,
     expiry_date: lab.expiry_date || addDays(undefined, 7),
     monthly_limit: Number(lab.monthly_limit ?? 500),
@@ -213,16 +212,36 @@ function buildLabDbPayload(lab: LabClient): Record<string, any> {
 }
 
 async function upsertLabsWithFallback(payloads: Record<string, any>[]) {
-  const firstTry = await supabase
-    .from("labs")
-    .upsert(payloads, { onConflict: "id" })
-    .select("*");
+  let currentPayloads = payloads.map((p) => ({ ...p }));
 
-  if (!firstTry.error) {
-    return { data: firstTry.data || payloads, error: null };
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const res = await supabase
+      .from("labs")
+      .upsert(currentPayloads, { onConflict: "id" })
+      .select("*");
+
+    if (!res.error) {
+      return { data: res.data || currentPayloads, error: null };
+    }
+
+    const msg = res.error.message || "";
+    const missingColMatch = msg.match(
+      /Could not find the '([^']+)' column of 'labs'/i
+    );
+    if (missingColMatch && missingColMatch[1]) {
+      const badCol = missingColMatch[1];
+      currentPayloads = currentPayloads.map((row) => {
+        const copy = { ...row };
+        delete copy[badCol];
+        return copy;
+      });
+      continue;
+    }
+
+    return { data: null, error: res.error };
   }
 
-  // Fallback to minimal core columns if optional columns differ in schema
+  // Final fallback to minimal core columns
   const minimalPayloads = payloads.map((p) => ({
     id: p.id,
     lab_name: p.lab_name,
@@ -230,16 +249,16 @@ async function upsertLabsWithFallback(payloads: Record<string, any>[]) {
     phone: p.phone,
   }));
 
-  const secondTry = await supabase
+  const finalTry = await supabase
     .from("labs")
     .upsert(minimalPayloads, { onConflict: "id" })
     .select("*");
 
-  if (!secondTry.error) {
-    return { data: secondTry.data || payloads, error: null };
+  if (!finalTry.error) {
+    return { data: finalTry.data || payloads, error: null };
   }
 
-  return { data: null, error: firstTry.error };
+  return { data: null, error: finalTry.error };
 }
 
 export default function MasterAdminDashboard() {
@@ -312,15 +331,58 @@ export default function MasterAdminDashboard() {
     }
 
     if (labRows && labRows.length > 0) {
-      const normalized = labRows.map(normalizeLabRow);
+      const normalized = labRows.map((row: any) => {
+        const localMatch = localNormalized.find(
+          (loc) =>
+            loc.id === row.id ||
+            (loc.lab_name &&
+              row.lab_name &&
+              loc.lab_name.toLowerCase() === row.lab_name.toLowerCase())
+        );
+        const norm = normalizeLabRow(row);
+        return {
+          ...norm,
+          username: norm.username || localMatch?.username || "",
+          password: norm.password || localMatch?.password || "",
+          email: norm.email || localMatch?.email || "",
+          city: norm.city || localMatch?.city || "",
+          plan: row.plan || localMatch?.plan || norm.plan,
+          expiry_date:
+            row.expiry_date || localMatch?.expiry_date || norm.expiry_date,
+          monthly_limit:
+            row.monthly_limit ?? localMatch?.monthly_limit ?? norm.monthly_limit,
+          extra_credits:
+            row.extra_credits ?? localMatch?.extra_credits ?? norm.extra_credits,
+          machine_interface_active:
+            row.machine_interface_active ??
+            localMatch?.machine_interface_active ??
+            norm.machine_interface_active,
+        };
+      });
       setLabs(normalized);
       localStorage.setItem("drn_saas_labs", JSON.stringify(normalized));
     } else if (localNormalized.length > 0) {
       const payloads = localNormalized.map(buildLabDbPayload);
-      const { data: upserted, error: pushErr } = await upsertLabsWithFallback(payloads);
+      const { data: upserted, error: pushErr } = await upsertLabsWithFallback(
+        payloads
+      );
 
       if (!pushErr && upserted) {
-        const synced = upserted.map(normalizeLabRow);
+        const synced = localNormalized.map((loc, idx) => ({
+          ...loc,
+          ...(upserted[idx] ? normalizeLabRow(upserted[idx]) : {}),
+          username: upserted[idx]?.username || loc.username,
+          password: upserted[idx]?.password || loc.password,
+          email: loc.email || "",
+          city: loc.city || "",
+          plan: upserted[idx]?.plan || loc.plan,
+          expiry_date: upserted[idx]?.expiry_date || loc.expiry_date,
+          monthly_limit: upserted[idx]?.monthly_limit ?? loc.monthly_limit,
+          extra_credits: upserted[idx]?.extra_credits ?? loc.extra_credits,
+          machine_interface_active:
+            upserted[idx]?.machine_interface_active ??
+            loc.machine_interface_active,
+        }));
         setLabs(synced);
         localStorage.setItem("drn_saas_labs", JSON.stringify(synced));
         flash(`Synced ${synced.length} local lab(s) to Supabase cloud!`);
@@ -424,16 +486,19 @@ export default function MasterAdminDashboard() {
       syncActiveLabBrowserState(target, false);
 
       const payload = buildLabDbPayload(target);
-      const { data: savedRows, error } = await upsertLabsWithFallback([payload]);
+      const { data: savedRows, error } = await upsertLabsWithFallback([
+        payload,
+      ]);
 
       if (error) {
         flash(`Supabase save failed: ${error.message}`);
       } else if (savedRows && savedRows[0]) {
-        const rowNorm = {
+        const rowNorm: LabClient = {
           ...normalizeLabRow(savedRows[0]),
           username: savedRows[0].username || target.username,
           password: savedRows[0].password || target.password,
-          email: savedRows[0].email || target.email,
+          email: savedRows[0].email || target.email || "",
+          city: savedRows[0].city || target.city || "",
           plan: savedRows[0].plan || target.plan,
           expiry_date: savedRows[0].expiry_date || target.expiry_date,
           monthly_limit: savedRows[0].monthly_limit ?? target.monthly_limit,
@@ -458,7 +523,8 @@ export default function MasterAdminDashboard() {
       const rawLocal: any[] = JSON.parse(
         localStorage.getItem("drn_saas_labs") || "[]"
       );
-      const sourceList = labs.length > 0 ? labs : rawLocal.map(normalizeLabRow);
+      const sourceList =
+        labs.length > 0 ? labs : rawLocal.map(normalizeLabRow);
       if (sourceList.length === 0) {
         flash("No labs to sync yet. Create a lab first.");
         return;
@@ -470,7 +536,23 @@ export default function MasterAdminDashboard() {
         flash(`Cloud sync failed: ${error.message}`);
         return;
       }
-      const synced = (data || payloads).map(normalizeLabRow);
+      const synced = sourceList.map((src, idx) => {
+        const dbRow = data && data[idx] ? data[idx] : {};
+        return {
+          ...src,
+          ...normalizeLabRow(dbRow),
+          username: dbRow.username || src.username,
+          password: dbRow.password || src.password,
+          email: src.email || "",
+          city: src.city || "",
+          plan: dbRow.plan || src.plan,
+          expiry_date: dbRow.expiry_date || src.expiry_date,
+          monthly_limit: dbRow.monthly_limit ?? src.monthly_limit,
+          extra_credits: dbRow.extra_credits ?? src.extra_credits,
+          machine_interface_active:
+            dbRow.machine_interface_active ?? src.machine_interface_active,
+        };
+      });
       setLabs(synced);
       localStorage.setItem("drn_saas_labs", JSON.stringify(synced));
       flash(`Synced ${synced.length} lab(s) to Supabase!`);
