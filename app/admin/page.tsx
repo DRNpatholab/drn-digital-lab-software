@@ -350,7 +350,7 @@ export default function MasterAdminDashboard() {
         document.cookie.includes("drn_role=admin"));
 
     if (!hasMasterSession) {
-      router.replace("/master-login");
+      router.replace("/");
       return;
     }
 
@@ -982,7 +982,7 @@ export default function MasterAdminDashboard() {
     sessionStorage.removeItem("drn_master_session_active");
     sessionStorage.removeItem("drn_admin_pin_unlocked");
     document.cookie = "drn_role=; path=/; max-age=0; SameSite=Lax";
-    window.location.assign("/master-login");
+    window.location.assign("/");
   };
 
   if (authChecking) {
