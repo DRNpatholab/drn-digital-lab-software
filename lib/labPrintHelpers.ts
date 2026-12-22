@@ -205,12 +205,12 @@ function buildInlineBarcodeHtml(textValue: string): string {
     return `
       <div style="display:inline-block;text-align:center;margin-top:3px;background:#ffffff;">
         <img src="${dataUrl}" alt="${escapeHtml(clean)}" style="display:block;margin:0 auto;height:20px;max-width:110px;object-fit:contain;" />
-        <div style="font-size:8px;font-weight:800;letter-spacing:0.4px;color:#020617;margin-top:1px;">${escapeHtml(clean)}</div>
+        <div style="font-size:8.5px;font-weight:800;letter-spacing:0.4px;color:#020617;margin-top:1px;">${escapeHtml(clean)}</div>
       </div>
     `;
   }
 
-  return `<div style="font-size:8px;font-weight:800;color:#020617;margin-top:3px;">${escapeHtml(clean)}</div>`;
+  return `<div style="font-size:8.5px;font-weight:800;color:#020617;margin-top:3px;">${escapeHtml(clean)}</div>`;
 }
 
 function buildQrDataUrl(payload: string, size = 148): string {
@@ -332,7 +332,7 @@ function getTestClinicalNoteHtml(test: BilledTestItem): string {
   if (!noteText) return '';
 
   return `
-    <div style="margin-top:4px;margin-bottom:8px;padding:5px 8px;background:#f8fafc;border-left:3px solid #334155;font-size:10px;line-height:1.38;color:#1e293b;">
+    <div style="margin-top:4px;margin-bottom:8px;padding:5px 8px;background:#f8fafc;border-left:3px solid #334155;font-size:10.5px;line-height:1.4;color:#1e293b;">
       ${escapeHtml(noteText)}
     </div>
   `;
@@ -348,7 +348,7 @@ function triggerHtmlDownload(htmlContent: string, filename: string) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
 async function loadJsPdfConstructor(): Promise<any | null> {
@@ -394,6 +394,7 @@ async function buildDirectPdfBlob(
     const marginX = 10;
     const contentW = pageW - marginX * 2;
     const ageNum = Number(patient.age) || undefined;
+    const safeTests = Array.isArray(patient.tests) ? patient.tests : [];
 
     const labTitle = String(
       lab.print_lab_name || lab.lab_name || 'DRN DIAGNOSTIC LABORATORY'
@@ -436,7 +437,7 @@ async function buildDirectPdfBlob(
 
     const items: PdfItem[] = [];
     const deptGroups: Record<string, BilledTestItem[]> = {};
-    patient.tests.forEach((t) => {
+    safeTests.forEach((t) => {
       const dept = t.department || 'GENERAL DIAGNOSTICS';
       if (!deptGroups[dept]) deptGroups[dept] = [];
       deptGroups[dept].push(t);
@@ -445,10 +446,11 @@ async function buildDirectPdfBlob(
     Object.entries(deptGroups).forEach(([deptName, tests]) => {
       items.push({ type: 'dept', text: `DEPARTMENT OF ${deptName.toUpperCase()}` });
       tests.forEach((test) => {
-        if (test.parameters.length > 1) {
+        const safeParams = Array.isArray(test.parameters) ? test.parameters : [];
+        if (safeParams.length > 1) {
           items.push({ type: 'panel', text: test.name.toUpperCase() });
         }
-        test.parameters.forEach((param) => {
+        safeParams.forEach((param) => {
           const rawVal = String(patient.results?.[param.id] ?? '').trim();
           const flag = evaluateParameterFlag(rawVal, param, patient.gender, ageNum);
           const isHighOrLow =
@@ -494,13 +496,13 @@ async function buildDirectPdfBlob(
         }
         const textStartX = lab.logo_url ? marginX + 15 : marginX;
         doc.setFont(pdfTitleFont, 'bold');
-        doc.setFontSize(14.5);
+        doc.setFontSize(15);
         doc.setTextColor(titleR, titleG, titleB);
         doc.text(labTitle, textStartX, y + 5);
 
         if (labAddr) {
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(8.5);
+          doc.setFontSize(9);
           doc.setTextColor(2, 6, 23);
           doc.text(labAddr, textStartX, y + 10.5);
         }
@@ -526,13 +528,13 @@ async function buildDirectPdfBlob(
         baselineY: number
       ) => {
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(9.5);
+        doc.setFontSize(10.2);
         doc.setTextColor(2, 6, 23);
         doc.text(label, x, baselineY);
         const labelW = doc.getTextWidth(label);
 
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(9.5);
+        doc.setFontSize(10.2);
         doc.setTextColor(51, 65, 85);
         doc.text(value, x + labelW + 1.5, baselineY);
       };
@@ -594,15 +596,15 @@ async function buildDirectPdfBlob(
       y += boxH + 2.5;
 
       doc.setFillColor(226, 232, 240);
-      doc.rect(marginX, y, contentW, 6, 'F');
+      doc.rect(marginX, y, contentW, 6.2, 'F');
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
+      doc.setFontSize(8.8);
       doc.setTextColor(2, 6, 23);
-      doc.text('TEST / PARAMETER', marginX + 2, y + 4);
-      doc.text('RESULT', marginX + 74, y + 4);
-      doc.text('FLAG', marginX + 108, y + 4);
-      doc.text('UNIT', marginX + 122, y + 4);
-      doc.text('REFERENCE INTERVAL', marginX + 146, y + 4);
+      doc.text('TEST / PARAMETER', marginX + 2, y + 4.1);
+      doc.text('RESULT', marginX + 74, y + 4.1);
+      doc.text('FLAG', marginX + 108, y + 4.1);
+      doc.text('UNIT', marginX + 122, y + 4.1);
+      doc.text('REFERENCE INTERVAL', marginX + 146, y + 4.1);
 
       const footerY = pageH - 15.5;
       if (withLetterhead) {
@@ -614,7 +616,7 @@ async function buildDirectPdfBlob(
         doc.setTextColor(29, 78, 216);
         doc.text(`MOBILE: ${mobileText}`, marginX + 3, footerY + 6.3);
 
-        doc.setFontSize(8);
+        doc.setFontSize(8.5);
         doc.setTextColor(2, 6, 23);
         doc.text(
           `MON-SAT: ${monSatText} | SUN: ${sunText} (${pageNum}/${totalPagesCount})`,
@@ -626,7 +628,7 @@ async function buildDirectPdfBlob(
         doc.setDrawColor(203, 213, 225);
         doc.line(marginX, footerY, pageW - marginX, footerY);
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8);
+        doc.setFontSize(8.5);
         doc.setTextColor(71, 85, 105);
         doc.text(`${labTitle} • ${reportDateTime}`, marginX, footerY + 4.5);
         doc.text(`PAGE ${pageNum} OF ${totalPagesCount}`, pageW - marginX, footerY + 4.5, {
@@ -634,7 +636,7 @@ async function buildDirectPdfBlob(
         });
       }
 
-      return y + 8.2;
+      return y + 8.4;
     };
 
     const bottomLimitY = pageH - 29;
@@ -643,14 +645,14 @@ async function buildDirectPdfBlob(
     for (const it of items) {
       const h =
         it.type === 'dept'
-          ? 7.2
+          ? 7.8
           : it.type === 'panel'
-          ? 6.4
+          ? 6.9
           : it.type === 'note'
-          ? 12
+          ? 12.5
           : it.prev
-          ? 8.8
-          : 5.8;
+          ? 9.2
+          : 6.2;
       if (simY + h > bottomLimitY) {
         simPage++;
         simY = (withLetterhead ? 46.5 : 80.3) + h;
@@ -671,64 +673,64 @@ async function buildDirectPdfBlob(
 
     for (const it of items) {
       if (it.type === 'dept') {
-        if (y + 7.2 > bottomLimitY) startNewPage();
+        if (y + 7.8 > bottomLimitY) startNewPage();
         doc.setFillColor(203, 213, 225);
+        doc.rect(marginX, y, contentW, 6.2, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.8);
+        doc.setTextColor(2, 6, 23);
+        doc.text(it.text, marginX + 2.5, y + 4.1);
+        y += 7.8;
+      } else if (it.type === 'panel') {
+        if (y + 6.9 > bottomLimitY) startNewPage();
+        doc.setFillColor(226, 232, 240);
         doc.rect(marginX, y, contentW, 5.6, 'F');
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8);
+        doc.setFontSize(8.6);
         doc.setTextColor(2, 6, 23);
-        doc.text(it.text, marginX + 2.5, y + 3.8);
-        y += 7.2;
-      } else if (it.type === 'panel') {
-        if (y + 6.4 > bottomLimitY) startNewPage();
-        doc.setFillColor(226, 232, 240);
-        doc.rect(marginX, y, contentW, 5.2, 'F');
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8);
-        doc.setTextColor(2, 6, 23);
-        doc.text(it.text, marginX + 3, y + 3.6);
-        y += 6.4;
+        doc.text(it.text, marginX + 3, y + 3.8);
+        y += 6.9;
       } else if (it.type === 'param') {
-        const rowH = it.prev ? 8.8 : 5.8;
+        const rowH = it.prev ? 9.2 : 6.2;
         if (y + rowH > bottomLimitY) startNewPage();
 
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8);
+        doc.setFontSize(8.8);
         doc.setTextColor(15, 23, 42);
         const nameLines = doc.splitTextToSize(it.name, 69);
-        doc.text(nameLines[0] || '', marginX + 2, y + 3.9);
+        doc.text(nameLines[0] || '', marginX + 2, y + 4.1);
 
         if (it.flag) {
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(9.5);
+          doc.setFontSize(10.2);
           doc.setTextColor(153, 27, 27);
         } else {
           doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8);
+          doc.setFontSize(8.8);
           doc.setTextColor(30, 41, 59);
         }
-        doc.text(it.val, marginX + 74, y + 3.9);
+        doc.text(it.val, marginX + 74, y + 4.1);
 
         if (it.prev) {
           doc.setFont('helvetica', 'normal');
-          doc.setFontSize(6.8);
+          doc.setFontSize(7.4);
           doc.setTextColor(71, 85, 105);
-          doc.text(it.prev, marginX + 74, y + 7.4);
+          doc.text(it.prev, marginX + 74, y + 7.7);
         }
 
         if (it.flag) {
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(9);
+          doc.setFontSize(9.8);
           doc.setTextColor(220, 38, 38);
-          doc.text(it.flag, marginX + 109, y + 3.9);
+          doc.text(it.flag, marginX + 109, y + 4.1);
         }
 
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8);
+        doc.setFontSize(8.8);
         doc.setTextColor(30, 41, 59);
-        doc.text(it.unit, marginX + 122, y + 3.9);
+        doc.text(it.unit, marginX + 122, y + 4.1);
         const refLines = doc.splitTextToSize(it.ref, 43);
-        doc.text(refLines[0] || '', marginX + 146, y + 3.9);
+        doc.text(refLines[0] || '', marginX + 146, y + 4.1);
 
         doc.setDrawColor(203, 213, 225);
         doc.setLineWidth(0.2);
@@ -736,14 +738,14 @@ async function buildDirectPdfBlob(
         y += rowH;
       } else if (it.type === 'note') {
         const wrappedNote = doc.splitTextToSize(it.text, contentW - 6);
-        const noteH = wrappedNote.length * 3.5 + 3.5;
+        const noteH = wrappedNote.length * 3.8 + 3.8;
         if (y + noteH > bottomLimitY) startNewPage();
         doc.setFillColor(248, 250, 252);
         doc.rect(marginX, y + 0.5, contentW, noteH, 'F');
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.4);
+        doc.setFontSize(8);
         doc.setTextColor(30, 41, 59);
-        doc.text(wrappedNote, marginX + 3, y + 3.8);
+        doc.text(wrappedNote, marginX + 3, y + 4.0);
         y += noteH + 3;
       }
     }
@@ -751,7 +753,7 @@ async function buildDirectPdfBlob(
     if (y + 24 > bottomLimitY) startNewPage();
     y += 4;
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
+    doc.setFontSize(9);
     doc.setTextColor(2, 6, 23);
     doc.text('- END OF REPORT -', pageW / 2, y + 3, { align: 'center' });
 
@@ -759,7 +761,7 @@ async function buildDirectPdfBlob(
     doc.setDrawColor(2, 6, 23);
     doc.line(marginX + 8, y, marginX + 68, y);
     doc.line(pageW - marginX - 68, y, pageW - marginX - 8, y);
-    doc.setFontSize(8);
+    doc.setFontSize(8.5);
     doc.text((lab.tech_name || 'LAB TECHNOLOGIST').toUpperCase(), marginX + 38, y + 4, {
       align: 'center',
     });
@@ -800,10 +802,10 @@ function buildLetterheadHeaderHtml(lab: LabBrandingConfig, withLetterhead: boole
       <div style="display:flex;align-items:center;min-width:0;flex:1;">
         ${logoHtml}
         <div style="min-width:0;">
-          <div style="font-family:${chosenFont};font-size:19px;font-weight:900;letter-spacing:0.4px;line-height:1.15;color:${chosenColor};">
+          <div style="font-family:${chosenFont};font-size:20px;font-weight:900;letter-spacing:0.4px;line-height:1.15;color:${chosenColor};">
             ${displayName}
           </div>
-          <div style="font-size:9.5px;font-weight:800;color:#020617;margin-top:2px;line-height:1.25;">
+          <div style="font-size:10px;font-weight:800;color:#020617;margin-top:2px;line-height:1.25;">
             ${upperText(lab.address || '')}
           </div>
         </div>
@@ -832,7 +834,7 @@ function buildPageFooterHtml(
 
   if (!withLetterhead) {
     return `
-      <div style="width:100%;border-top:1px solid #cbd5e1;padding-top:5px;font-size:9.5px;font-weight:700;color:#334155;display:flex;justify-content:space-between;background:#ffffff;">
+      <div style="width:100%;border-top:1px solid #cbd5e1;padding-top:5px;font-size:10px;font-weight:700;color:#334155;display:flex;justify-content:space-between;background:#ffffff;">
         <span>${upperText(lab.print_lab_name || lab.lab_name)} • ${reportStamp}</span>
         <span>PAGE ${pageIndex + 1} OF ${totalPages}</span>
       </div>
@@ -844,7 +846,7 @@ function buildPageFooterHtml(
       <div style="white-space:nowrap;font-size:18px;font-weight:900;line-height:1.1;">
         MOBILE: <span style="color:#1d4ed8;">${mobileText}</span>
       </div>
-      <div style="text-align:right;line-height:1.25;font-size:9.5px;">
+      <div style="text-align:right;line-height:1.25;font-size:10px;">
         <span>MON - SAT: <span style="color:#020617;">${monSatText}</span> &nbsp;|&nbsp; SUNDAY: <span style="color:#15803d;">${sunText}</span></span>
         <span style="margin-left:10px;color:#334155;">(${pageIndex + 1}/${totalPages})</span>
       </div>
@@ -859,6 +861,7 @@ export function buildA4ReportHtml(
 ): string {
   const { withLetterhead, previousResults } = options;
   const ageNum = Number(patient.age) || undefined;
+  const safeTests = Array.isArray(patient.tests) ? patient.tests : [];
 
   const sampleCollectionExact = upperText(
     formatExactDayDateTime(
@@ -878,7 +881,7 @@ export function buildA4ReportHtml(
   const barcodeHtml = buildInlineBarcodeHtml(patient.reg_no);
 
   const deptGroups: Record<string, BilledTestItem[]> = {};
-  patient.tests.forEach((t) => {
+  safeTests.forEach((t) => {
     const dept = t.department || 'GENERAL DIAGNOSTICS';
     if (!deptGroups[dept]) deptGroups[dept] = [];
     deptGroups[dept].push(t);
@@ -888,9 +891,9 @@ export function buildA4ReportHtml(
   Object.entries(deptGroups).forEach(([deptName, tests], deptIdx) => {
     entries.push({
       kind: 'dept',
-      weight: deptIdx === 0 ? 1.05 : 1.45,
+      weight: deptIdx === 0 ? 1.15 : 1.55,
       html: `
-        <div style="margin-top:${deptIdx === 0 ? '3px' : '10px'};margin-bottom:4px;background:#cbd5e1;color:#020617;font-weight:800;font-size:10.5px;padding:4px 8px;border-left:4px solid #020617;text-transform:uppercase;">
+        <div style="margin-top:${deptIdx === 0 ? '3px' : '10px'};margin-bottom:4px;background:#cbd5e1;color:#020617;font-weight:800;font-size:11.5px;padding:4.5px 8px;border-left:4px solid #020617;text-transform:uppercase;">
           DEPARTMENT OF ${upperText(deptName)}
         </div>
       `,
@@ -898,13 +901,14 @@ export function buildA4ReportHtml(
 
     tests.forEach((test, testIdx) => {
       const testNoteHtml = getTestClinicalNoteHtml(test);
+      const safeParams = Array.isArray(test.parameters) ? test.parameters : [];
 
-      if (test.parameters.length > 1) {
+      if (safeParams.length > 1) {
         entries.push({
           kind: 'panel',
-          weight: testIdx === 0 ? 0.95 : 1.35,
+          weight: testIdx === 0 ? 1.05 : 1.45,
           html: `
-            <div style="margin-top:${testIdx === 0 ? '2px' : '8px'};margin-bottom:2px;padding:3.5px 8px;font-weight:800;font-size:10px;color:#020617;background:#e2e8f0;border-bottom:1px solid #475569;">
+            <div style="margin-top:${testIdx === 0 ? '2px' : '8px'};margin-bottom:2px;padding:4px 8px;font-weight:800;font-size:11px;color:#020617;background:#e2e8f0;border-bottom:1px solid #475569;">
               ${upperText(test.name)}
             </div>
           `,
@@ -917,7 +921,7 @@ export function buildA4ReportHtml(
         });
       }
 
-      test.parameters.forEach((param) => {
+      safeParams.forEach((param) => {
         const val = patient.results?.[param.id] ?? '';
         const flag = evaluateParameterFlag(val, param, patient.gender, ageNum);
         const isHighOrLow =
@@ -935,32 +939,32 @@ export function buildA4ReportHtml(
 
         const prevVal = previousResults?.[param.id];
         const prevBadge = prevVal
-          ? `<span style="display:block;font-size:8.5px;color:#475569;font-weight:400;margin-top:1px;">PREV: ${upperText(prevVal)}</span>`
+          ? `<span style="display:block;font-size:9px;color:#475569;font-weight:400;margin-top:1px;">PREV: ${upperText(prevVal)}</span>`
           : '';
 
-        const resultFontSize = isHighOrLow ? '11.5px' : '10px';
+        const resultFontSize = isHighOrLow ? '12.5px' : '11px';
         const resultFontWeight = isHighOrLow ? '900' : '400';
         const resultColor = isHighOrLow ? '#7f1d1d' : '#1e293b';
 
         entries.push({
           kind: 'param',
-          weight: prevVal ? 1.3 : 0.95,
+          weight: prevVal ? 1.4 : 1.08,
           html: `
-            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:6px;padding:4px 8px;border-bottom:1px solid #e2e8f0;font-size:10px;line-height:1.32;">
-              <div style="width:36%;padding-left:${test.parameters.length > 1 ? '10px' : '0px'};font-weight:500;color:#0f172a;word-break:break-word;">
+            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:6px;padding:4.5px 8px;border-bottom:1px solid #e2e8f0;font-size:11px;line-height:1.36;">
+              <div style="width:36%;padding-left:${safeParams.length > 1 ? '10px' : '0px'};font-weight:500;color:#0f172a;word-break:break-word;">
                 ${upperText(param.name)}
               </div>
               <div style="width:18%;font-size:${resultFontSize};font-weight:${resultFontWeight};color:${resultColor};word-break:break-word;">
                 ${upperText(val || 'PENDING')}
                 ${prevBadge}
               </div>
-              <div style="width:9%;font-size:10.5px;font-weight:900;color:#dc2626;text-align:center;">
+              <div style="width:9%;font-size:11.5px;font-weight:900;color:#dc2626;text-align:center;">
                 ${flagLabel}
               </div>
-              <div style="width:14%;font-size:10px;font-weight:400;color:#1e293b;">
+              <div style="width:14%;font-size:11px;font-weight:400;color:#1e293b;">
                 ${escapeHtml(param.unit)}
               </div>
-              <div style="width:23%;font-size:10px;font-weight:400;color:#1e293b;word-break:break-word;">
+              <div style="width:23%;font-size:11px;font-weight:400;color:#1e293b;word-break:break-word;">
                 ${escapeHtml(param.referenceText)}
               </div>
             </div>
@@ -971,14 +975,14 @@ export function buildA4ReportHtml(
       if (testNoteHtml) {
         entries.push({
           kind: 'note',
-          weight: 1.8,
+          weight: 1.9,
           html: testNoteHtml,
         });
       }
     });
   });
 
-  const MAX_PAGE_WEIGHT = 23.5;
+  const MAX_PAGE_WEIGHT = 21.5;
   const pages: ReportRenderEntry[][] = [];
   let currentPage: ReportRenderEntry[] = [];
   let currentWeight = 0;
@@ -1031,10 +1035,10 @@ export function buildA4ReportHtml(
               </div>`
             : `<div style="height:36px;"></div>`
         }
-        <div style="border-top:1px solid #020617;padding-top:3px;font-size:10px;font-weight:800;color:#020617;">
+        <div style="border-top:1px solid #020617;padding-top:3px;font-size:10.5px;font-weight:800;color:#020617;">
           ${upperText(s.name || 'AUTHORIZED SIGNATORY')}
         </div>
-        <div style="font-size:9px;font-weight:600;color:#334155;">${upperText(s.role)}</div>
+        <div style="font-size:9.5px;font-weight:600;color:#334155;">${upperText(s.role)}</div>
       </div>
     `
     )
@@ -1042,22 +1046,22 @@ export function buildA4ReportHtml(
 
   const patientDetailsBoxHtml = `
     <div style="border:1.5px solid #020617;border-radius:6px;padding:5px 9px;display:flex;justify-content:space-between;align-items:center;background:#f8fafc;gap:8px;width:100%;margin-bottom:5px;">
-      <table style="width:78%;font-size:10px;line-height:1.35;border-collapse:collapse;color:#020617;">
+      <table style="width:78%;font-size:11px;line-height:1.4;border-collapse:collapse;color:#020617;">
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">PATIENT NAME:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.title)} ${upperText(patient.patient_name)}</span></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">REG / LAB ID:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.reg_no)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">PATIENT NAME:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.title)} ${upperText(patient.patient_name)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">REG / LAB ID:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.reg_no)}</span></td>
         </tr>
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">AGE / GENDER:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</span></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">SAMPLE COLLECTION DATE:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${sampleCollectionExact}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">AGE / GENDER:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">SAMPLE COLLECTION DATE:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${sampleCollectionExact}</span></td>
         </tr>
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">REFERRED BY:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.referring_doctor || 'SELF')}</span></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">REPORT DATE:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${reportDateExact}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">REFERRED BY:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.referring_doctor || 'SELF')}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">REPORT DATE:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${reportDateExact}</span></td>
         </tr>
         ${
           patient.patient_type === 'B2B' && patient.b2b_partner_name
-            ? `<tr><td colspan="2" style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:10px;font-weight:900;color:#020617;">B2B PARTNER:</strong> <span style="font-size:10px;font-weight:500;color:#334155;">${upperText(patient.b2b_partner_name)}</span></td></tr>`
+            ? `<tr><td colspan="2" style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#020617;">B2B PARTNER:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.b2b_partner_name)}</span></td></tr>`
             : ''
         }
       </table>
@@ -1066,7 +1070,7 @@ export function buildA4ReportHtml(
         ${barcodeHtml}
       </div>
     </div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;font-size:9.5px;font-weight:800;color:#020617;background:#e2e8f0;border-top:1.5px solid #020617;border-bottom:1.5px solid #020617;margin-bottom:3px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4.5px 8px;font-size:10.5px;font-weight:800;color:#020617;background:#e2e8f0;border-top:1.5px solid #020617;border-bottom:1.5px solid #020617;margin-bottom:3px;">
       <div style="width:36%;">TEST / PARAMETER</div>
       <div style="width:18%;">RESULT</div>
       <div style="width:9%;text-align:center;">FLAG</div>
@@ -1087,7 +1091,7 @@ export function buildA4ReportHtml(
       const endBlockHtml = isLastPage
         ? `
           <div style="margin-top:10px;padding-top:4px;">
-            <div style="text-align:center;font-weight:800;font-size:10px;letter-spacing:1px;color:#020617;margin:6px 0 10px 0;">
+            <div style="text-align:center;font-weight:800;font-size:10.5px;letter-spacing:1px;color:#020617;margin:6px 0 10px 0;">
               - END OF REPORT -
             </div>
             <div style="display:flex;justify-content:space-around;align-items:flex-end;gap:16px;flex-wrap:wrap;background:#ffffff;">
@@ -1296,8 +1300,9 @@ export function generateBillInvoice(
 ) {
   const { size, withLetterhead, downloadOnly } = options;
   const isA5 = size === 'A5';
+  const safeTests = Array.isArray(patient.tests) ? patient.tests : [];
 
-  const rowsHtml = patient.tests
+  const rowsHtml = safeTests
     .map(
       (t, idx) => `
       <tr style="border-bottom:1px solid #cbd5e1;">
@@ -1431,12 +1436,14 @@ export function generateBarcodeLabels(
 ) {
   const labelsHtml = patients
     .map((p) => {
+      const safeTests = Array.isArray(p.tests) ? p.tests : [];
       const barcodeHtml = buildInlineBarcodeHtml(p.reg_no);
-      const sampleTypes = Array.from(new Set(p.tests.map((t) => t.sampleType))).join(', ');
+      const sampleTypes = Array.from(new Set(safeTests.map((t) => t.sampleType))).join(', ');
+      const genderInitial = (p.gender || '')[0] || '';
       return `
         <div style="border:1.5px solid #000000;border-radius:6px;padding:8px;width:235px;display:inline-block;margin:6px;text-align:center;page-break-inside:avoid;">
           <div style="font-size:10px;font-weight:900;text-transform:uppercase;">${upperText(labName)}</div>
-          <div style="font-size:11px;font-weight:800;margin:2px 0;">${upperText(p.title)} ${upperText(p.patient_name)} (${upperText(p.age)}${upperText(p.age_unit)}/${upperText(p.gender[0] || '')})</div>
+          <div style="font-size:11px;font-weight:800;margin:2px 0;">${upperText(p.title)} ${upperText(p.patient_name)} (${upperText(p.age)}${upperText(p.age_unit)}/${upperText(genderInitial)})</div>
           ${barcodeHtml}
           <div style="font-size:9px;color:#334155;margin-top:2px;">${upperText(p.visit_date)} • ${upperText(sampleTypes || 'BLOOD')}</div>
         </div>
@@ -1475,7 +1482,8 @@ export function generateSampleCollectionSlip(
   labName: string,
   downloadOnly?: boolean
 ) {
-  const testsList = patient.tests
+  const safeTests = Array.isArray(patient.tests) ? patient.tests : [];
+  const testsList = safeTests
     .map(
       (t, i) =>
         `<li><strong>${i + 1}. ${upperText(t.name)}</strong> — <em>${upperText(t.sampleType)}</em></li>`
@@ -1539,8 +1547,9 @@ export function exportPatientsToCsv(patients: PatientLabRecord[], filename: stri
   ];
 
   const escapeCsv = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const rows = patients.map((p) =>
-    [
+  const rows = patients.map((p) => {
+    const safeTests = Array.isArray(p.tests) ? p.tests : [];
+    return [
       p.reg_no,
       p.visit_date,
       `${p.title} ${p.patient_name}`.trim(),
@@ -1550,7 +1559,7 @@ export function exportPatientsToCsv(patients: PatientLabRecord[], filename: stri
       p.patient_type,
       p.b2b_partner_name || '',
       p.referring_doctor,
-      p.tests.map((t) => t.name).join('; '),
+      safeTests.map((t) => t.name).join('; '),
       p.subtotal,
       p.discount,
       p.net_payable,
@@ -1562,8 +1571,8 @@ export function exportPatientsToCsv(patients: PatientLabRecord[], filename: stri
       p.results_entered ? 'Yes' : 'No',
     ]
       .map(escapeCsv)
-      .join(',')
-  );
+      .join(',');
+  });
 
   const csvContent = [headers.join(','), ...rows].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -1574,5 +1583,5 @@ export function exportPatientsToCsv(patients: PatientLabRecord[], filename: stri
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

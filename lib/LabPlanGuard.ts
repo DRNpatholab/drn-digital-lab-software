@@ -29,6 +29,19 @@ function isRealSupabaseId(id?: string | null): boolean {
   return Boolean(id) && !String(id).startsWith("LAB-");
 }
 
+function safeWriteLocalStorage(key: string, value: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
+}
+
+function normalizeOtpKey(accountKey: string): string {
+  return `drn_otp_${String(accountKey || "").trim().toLowerCase()}`;
+}
+
 export function getCurrentMonthStr(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -129,9 +142,7 @@ export async function consumeBilledEntryCredit(
   if (isProPlanValue(normalized.plan)) {
     const nextUsed = Number(normalized.used_entries ?? 0) + 1;
     const updated = { ...normalized, used_entries: nextUsed, usage_month: currentMonth };
-    if (typeof window !== "undefined") {
-      localStorage.setItem("drn_active_lab", JSON.stringify(updated));
-    }
+    safeWriteLocalStorage("drn_active_lab", JSON.stringify(updated));
     if (isRealSupabaseId(updated.id)) {
       try {
         await supabase
@@ -161,10 +172,8 @@ export async function consumeBilledEntryCredit(
     extra_credits: extra,
   };
 
-  if (typeof window !== "undefined") {
-    localStorage.setItem("drn_active_lab", JSON.stringify(updated));
-    localStorage.setItem("drn_lab_extra_credits", String(extra));
-  }
+  safeWriteLocalStorage("drn_active_lab", JSON.stringify(updated));
+  safeWriteLocalStorage("drn_lab_extra_credits", String(extra));
 
   if (isRealSupabaseId(updated.id)) {
     try {
@@ -203,10 +212,16 @@ export function getCurrentDeviceInfo(): {
     };
   }
 
-  let deviceId = localStorage.getItem("drn_device_fingerprint_id");
+  let deviceId = "";
+  try {
+    deviceId = localStorage.getItem("drn_device_fingerprint_id") || "";
+  } catch {
+    deviceId = "";
+  }
+
   if (!deviceId) {
     deviceId = `DEV-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-    localStorage.setItem("drn_device_fingerprint_id", deviceId);
+    safeWriteLocalStorage("drn_device_fingerprint_id", deviceId);
   }
 
   const ua = navigator.userAgent || "";
@@ -258,7 +273,7 @@ export function saveStoredAccountDevices(
   try {
     const map = JSON.parse(localStorage.getItem("drn_account_devices_v1") || "{}");
     map[accountKey] = devices;
-    localStorage.setItem("drn_account_devices_v1", JSON.stringify(map));
+    safeWriteLocalStorage("drn_account_devices_v1", JSON.stringify(map));
   } catch {
     // Ignore storage error
   }
@@ -288,15 +303,19 @@ export async function dispatchAccountOtp(params: {
 }): Promise<{ code: string; infoText: string }> {
   const code = String(Math.floor(100000 + Math.random() * 900000));
   if (typeof window !== "undefined") {
-    sessionStorage.setItem(
-      `drn_otp_${params.accountKey}`,
-      JSON.stringify({
-        code,
-        expiresAt: Date.now() + 10 * 60 * 1000,
-        destination: params.destination,
-        channel: params.channel,
-      })
-    );
+    try {
+      sessionStorage.setItem(
+        normalizeOtpKey(params.accountKey),
+        JSON.stringify({
+          code,
+          expiresAt: Date.now() + 10 * 60 * 1000,
+          destination: params.destination,
+          channel: params.channel,
+        })
+      );
+    } catch {
+      // Ignore sessionStorage error
+    }
   }
 
   if (params.channel === "email" && params.destination.includes("@")) {
@@ -337,12 +356,21 @@ export async function dispatchAccountOtp(params: {
 
 export function verifyAccountOtp(accountKey: string, enteredCode: string): boolean {
   if (typeof window === "undefined") return false;
+  const storageKey = normalizeOtpKey(accountKey);
   try {
-    const raw = sessionStorage.getItem(`drn_otp_${accountKey}`);
+    const raw = sessionStorage.getItem(storageKey);
     if (!raw) return false;
     const parsed = JSON.parse(raw);
-    if (Date.now() > Number(parsed.expiresAt || 0)) return false;
-    return String(parsed.code || "").trim() === String(enteredCode || "").trim();
+    if (Date.now() > Number(parsed.expiresAt || 0)) {
+      sessionStorage.removeItem(storageKey);
+      return false;
+    }
+    const isMatch =
+      String(parsed.code || "").trim() === String(enteredCode || "").trim();
+    if (isMatch) {
+      sessionStorage.removeItem(storageKey);
+    }
+    return isMatch;
   } catch {
     return false;
   }

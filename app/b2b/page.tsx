@@ -43,6 +43,13 @@ export interface B2BPartner {
   created_at?: string;
 }
 
+function formatOtpBanner(infoText: string, code: string): string {
+  if (process.env.NODE_ENV === 'development') {
+    return `${infoText} (Dev OTP: ${code})`;
+  }
+  return infoText;
+}
+
 export default function B2BPartnerManagementPage() {
   const router = useRouter();
 
@@ -51,6 +58,7 @@ export default function B2BPartnerManagementPage() {
   const [labId, setLabId] = useState<string | null>(null);
   const [isLabAuthenticated, setIsLabAuthenticated] = useState(true);
   const [loggedInB2BPartner, setLoggedInB2BPartner] = useState<B2BPartner | null>(null);
+  const [pendingDeletePartner, setPendingDeletePartner] = useState<B2BPartner | null>(null);
 
   const [labBranding, setLabBranding] = useState<LabBrandingConfig>({
     lab_name: 'DRN DIAGNOSTIC LABORATORY',
@@ -125,17 +133,96 @@ export default function B2BPartnerManagementPage() {
       if (rawPatients) {
         setAllPatientsSnapshot(JSON.parse(rawPatients));
       }
+      const cachedBranding = localStorage.getItem('drn_lab_branding_v1');
+      if (cachedBranding) {
+        const parsedBranding = JSON.parse(cachedBranding);
+        setLabBranding((prev) => ({ ...prev, ...parsedBranding }));
+      }
     } catch {
       // Ignore parse errors
     }
   }
 
   useEffect(() => {
-    initB2BPage();
+    void initB2BPage();
     const onStorage = () => refreshLocalSnapshots();
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const supabase = getB2BSupabase();
+
+    const channel = supabase
+      .channel(`b2b-portal-live-${labId || 'global'}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'b2b_partners' },
+        (payload: any) => {
+          const row = payload.new || payload.old;
+          if (!row) return;
+          if (labId && row.lab_id && String(row.lab_id) !== String(labId)) return;
+
+          setPartners((prev) => {
+            let next: B2BPartner[];
+            if (payload.eventType === 'DELETE') {
+              next = prev.filter((p) => p.id !== String(payload.old?.id || ''));
+            } else {
+              const incoming = payload.new as B2BPartner;
+              const existing = prev.find((p) => p.id === incoming.id);
+              const mergedRow: B2BPartner = {
+                ...incoming,
+                b2b_username: incoming.b2b_username || existing?.b2b_username || '',
+                b2b_password: incoming.b2b_password || existing?.b2b_password || '',
+              };
+              const without = prev.filter((p) => p.id !== incoming.id);
+              next = [mergedRow, ...without];
+            }
+            localStorage.setItem('drn_b2b_partners', JSON.stringify(next));
+            return next;
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'lab_patients' },
+        (payload: any) => {
+          const row = payload.new || payload.old;
+          if (!row) return;
+          if (labId && row.lab_id && String(row.lab_id) !== String(labId)) return;
+
+          setAllPatientsSnapshot((prev) => {
+            let next: PatientLabRecord[];
+            if (payload.eventType === 'DELETE') {
+              next = prev.filter((p) => String(p.id) !== String(payload.old?.id || ''));
+            } else if (row?.payload && typeof row.payload === 'object') {
+              const incoming: PatientLabRecord = {
+                ...(row.payload as PatientLabRecord),
+                is_cancelled: Boolean(row.is_cancelled ?? row.payload.is_cancelled),
+              };
+              const map = new Map<string, PatientLabRecord>();
+              for (const item of prev) map.set(String(item.id || item.reg_no), item);
+              map.set(String(incoming.id || incoming.reg_no), incoming);
+              next = Array.from(map.values()).sort((a, b) =>
+                String(b.created_at || b.visit_date || '').localeCompare(
+                  String(a.created_at || a.visit_date || '')
+                )
+              );
+            } else {
+              return prev;
+            }
+            localStorage.setItem('drn_lab_patients_v1', JSON.stringify(next));
+            return next;
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [labId]);
 
   function loadCachedPartners(): B2BPartner[] {
     if (typeof window === 'undefined') return [];
@@ -209,10 +296,19 @@ export default function B2BPartnerManagementPage() {
         userId = null;
       }
 
+      if (!userId && typeof window !== 'undefined') {
+        try {
+          const activeLocalLab = JSON.parse(localStorage.getItem('drn_active_lab') || 'null');
+          if (activeLocalLab?.id) userId = String(activeLocalLab.id);
+        } catch {
+          // Ignore
+        }
+      }
+
       setLabId(userId);
       setIsLabAuthenticated(Boolean(userId) || cameFromLab);
 
-      if (userId) {
+      if (userId && !String(userId).startsWith('LAB-')) {
         const { data: labsTableData } = await supabase
           .from('labs')
           .select('*')
@@ -255,7 +351,7 @@ export default function B2BPartnerManagementPage() {
         .select('*')
         .order('created_at', { ascending: false });
 
-      if (userId) {
+      if (userId && !String(userId).startsWith('LAB-')) {
         query = query.eq('lab_id', userId);
       }
 
@@ -333,7 +429,7 @@ export default function B2BPartnerManagementPage() {
 
     try {
       const dbInsertPayload: Record<string, any> = {
-        lab_id: labId,
+        lab_id: labId && !String(labId).startsWith('LAB-') ? labId : null,
         partner_name: basePayload.partner_name,
         contact_person: basePayload.contact_person,
         phone: basePayload.phone,
@@ -474,7 +570,7 @@ export default function B2BPartnerManagementPage() {
       purpose: 'B2B_FORGOT_PASSWORD',
     });
     setB2bForgotOtpSent(true);
-    setB2bForgotMsg(`${sent.infoText} (Demo OTP: ${sent.code})`);
+    setB2bForgotMsg(formatOtpBanner(sent.infoText, sent.code));
   }
 
   function handleVerifyB2BForgotOtp(e: React.FormEvent) {
@@ -536,7 +632,7 @@ export default function B2BPartnerManagementPage() {
       purpose: 'B2B_CHANGE_PASSWORD',
     });
     setB2bChgOtpSent(true);
-    setB2bPassStatus(`${sent.infoText} (Demo OTP: ${sent.code})`);
+    setB2bPassStatus(formatOtpBanner(sent.infoText, sent.code));
   }
 
   function handleVerifyB2BPortalOtp() {
@@ -688,8 +784,11 @@ export default function B2BPartnerManagementPage() {
     }
   }
 
-  async function handleDeletePartner(partner: B2BPartner) {
-    if (!window.confirm(`Delete B2B partner "${partner.partner_name}"?`)) return;
+  async function confirmDeletePartner() {
+    if (!pendingDeletePartner) return;
+    const partner = pendingDeletePartner;
+    setPendingDeletePartner(null);
+
     const supabase = getB2BSupabase();
     try {
       if (!partner.id.startsWith('local-')) {
@@ -1441,7 +1540,7 @@ export default function B2BPartnerManagementPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeletePartner(p)}
+                            onClick={() => setPendingDeletePartner(p)}
                             className="btn-radiant-danger px-3 py-1.5 rounded-lg text-xs font-semibold text-white"
                           >
                             Delete
@@ -1455,6 +1554,34 @@ export default function B2BPartnerManagementPage() {
             </div>
           )}
         </div>
+
+        {pendingDeletePartner && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+            <div className="bg-slate-900 border border-red-600/80 rounded-2xl p-6 max-w-md w-full space-y-4 shadow-2xl">
+              <h3 className="text-lg font-bold text-white">Delete B2B Partner?</h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Remove <strong className="text-white">{pendingDeletePartner.partner_name}</strong>{' '}
+                from the B2B partner ledger? This cannot be undone.
+              </p>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeletePartner(null)}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmDeletePartner()}
+                  className="btn-radiant-danger px-4 py-2 rounded-lg text-xs font-semibold text-white"
+                >
+                  Confirm Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {settlingPartner && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">

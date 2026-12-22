@@ -48,6 +48,8 @@ type LabViewTab =
   | 'referral_income'
   | 'settings';
 
+type LiveSyncStatus = 'connecting' | 'live' | 'reconnecting';
+
 interface PlatformConfig {
   upi_id: string;
   merchant_name: string;
@@ -435,6 +437,7 @@ export default function ClientLabPortal() {
   const router = useRouter();
 
   const [authChecking, setAuthChecking] = useState(true);
+  const [liveSyncStatus, setLiveSyncStatus] = useState<LiveSyncStatus>('connecting');
   const [activeTab, setActiveTab] = useState<LabViewTab>('enrollment');
   const [showPackageListView, setShowPackageListView] = useState(false);
   const [referralSubView, setReferralSubView] = useState<'referrals' | 'income'>('referrals');
@@ -445,6 +448,7 @@ export default function ClientLabPortal() {
   const [expandedSummaryPatientId, setExpandedSummaryPatientId] = useState<string | null>(
     null
   );
+  const [collapsedHistoryDates, setCollapsedHistoryDates] = useState<Record<string, boolean>>({});
 
   const [openReportMenuId, setOpenReportMenuId] = useState<string | null>(null);
   const [openBillMenuId, setOpenBillMenuId] = useState<string | null>(null);
@@ -504,6 +508,10 @@ export default function ClientLabPortal() {
   const [customTests, setCustomTests] = useState<DiagnosticTestItem[]>([]);
   const [customPackages, setCustomPackages] = useState<MasterHealthPackage[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
+  const [testOverrides, setTestOverrides] = useState<
+    Record<string, { name?: string; price?: number; parameters?: TestParameter[] }>
+  >({});
+  const [deletedTestIds, setDeletedTestIds] = useState<string[]>([]);
   const [favoriteTestIds, setFavoriteTestIds] = useState<string[]>([
     'HEM-001',
     'HEM-002',
@@ -527,6 +535,10 @@ export default function ClientLabPortal() {
   );
   const [editPriceTestId, setEditPriceTestId] = useState('');
   const [editPriceValue, setEditPriceValue] = useState('');
+  const [editPanelNameInput, setEditPanelNameInput] = useState('');
+  const [editPanelParamsDraft, setEditPanelParamsDraft] = useState<TestParameter[]>([]);
+  const [confirmDeleteParamIdx, setConfirmDeleteParamIdx] = useState<number | null>(null);
+  const [confirmDeletePanel, setConfirmDeletePanel] = useState(false);
 
   const [newPkgName, setNewPkgName] = useState('');
   const [newPkgMrp, setNewPkgMrp] = useState('1500');
@@ -586,6 +598,9 @@ export default function ClientLabPortal() {
 
   const [cancellingPatient, setCancellingPatient] = useState<PatientLabRecord | null>(null);
   const [cancelReasonInput, setCancelReasonInput] = useState('');
+  const [whatsappSharePatient, setWhatsappSharePatient] = useState<PatientLabRecord | null>(
+    null
+  );
 
   const allPackages: MasterHealthPackage[] = useMemo(
     () => [...customPackages, ...MASTER_HEALTH_PACKAGES],
@@ -593,11 +608,26 @@ export default function ClientLabPortal() {
   );
 
   const catalogTests: DiagnosticTestItem[] = useMemo(() => {
-    const merged = [...ALL_DIAGNOSTIC_TESTS, ...customTests];
-    return merged.map((t) =>
-      priceOverrides[t.id] !== undefined ? { ...t, price: priceOverrides[t.id] } : t
+    const deletedSet = new Set(deletedTestIds);
+    const merged = [...ALL_DIAGNOSTIC_TESTS, ...customTests].filter(
+      (t) => !deletedSet.has(t.id)
     );
-  }, [customTests, priceOverrides]);
+    return merged.map((t) => {
+      const ov = testOverrides[t.id];
+      const overridePrice =
+        ov?.price !== undefined
+          ? ov.price
+          : priceOverrides[t.id] !== undefined
+          ? priceOverrides[t.id]
+          : t.price;
+      return {
+        ...t,
+        name: ov?.name ? ov.name : t.name,
+        price: overridePrice,
+        parameters: ov?.parameters !== undefined ? ov.parameters : t.parameters,
+      };
+    });
+  }, [customTests, priceOverrides, testOverrides, deletedTestIds]);
 
   const doctorChartOptions = useMemo(() => {
     const seen = new Set<string>(['self']);
@@ -683,7 +713,7 @@ export default function ClientLabPortal() {
         : null;
     const effectiveLabId = String(
       explicitLabId || labId || activeLocal?.id || 'default-lab'
-    );
+    ).trim();
     const effectiveUser = String(
       explicitUsername ||
         labUsername ||
@@ -696,6 +726,7 @@ export default function ClientLabPortal() {
 
     try {
       const supabase = getSupabase();
+      const nowIso = new Date().toISOString();
       const rows = records.map((p) => ({
         id: String(p.id),
         lab_id: effectiveLabId,
@@ -705,11 +736,24 @@ export default function ClientLabPortal() {
         patient_name: p.patient_name,
         payload: p,
         is_cancelled: Boolean(p.is_cancelled),
-        updated_at: new Date().toISOString(),
+        created_at: p.created_at || nowIso,
+        updated_at: nowIso,
       }));
-      await supabase.from('lab_patients').upsert(rows, { onConflict: 'id' });
-    } catch {
-      // Ignore offline/network sync issues; local cache stays intact
+      const { error } = await supabase
+        .from('lab_patients')
+        .upsert(rows, { onConflict: 'id' });
+
+      if (error) {
+        console.error('Supabase lab_patients upsert failed:', error.message);
+        setLiveSyncStatus('reconnecting');
+        setStatusBanner({
+          type: 'err',
+          text: `Cloud sync failed: ${error.message}. Saved on this device only.`,
+        });
+      }
+    } catch (err: any) {
+      console.error('Cloud sync exception:', err);
+      setLiveSyncStatus('reconnecting');
     }
   }
 
@@ -719,24 +763,30 @@ export default function ClientLabPortal() {
   ): Promise<PatientLabRecord[]> {
     try {
       const supabase = getSupabase();
+      const cleanId = String(effectiveLabId || '').trim();
       const cleanUser = String(effectiveUsername || '').trim().toLowerCase();
       let query = supabase
         .from('lab_patients')
         .select('*')
-        .order('created_at', { ascending: false });
+        .order('updated_at', { ascending: false });
 
-      if (effectiveLabId && cleanUser) {
+      if (cleanId && cleanUser) {
         query = query.or(
-          `lab_id.eq.${effectiveLabId},lab_username.eq.${cleanUser}`
+          `lab_id.eq.${cleanId},lab_username.eq.${cleanUser}`
         );
-      } else if (effectiveLabId) {
-        query = query.eq('lab_id', effectiveLabId);
+      } else if (cleanId) {
+        query = query.eq('lab_id', cleanId);
       } else if (cleanUser) {
         query = query.eq('lab_username', cleanUser);
       }
 
       const { data, error } = await query;
-      if (error || !Array.isArray(data)) return [];
+      if (error) {
+        console.error('Supabase lab_patients fetch failed:', error.message);
+        setLiveSyncStatus('reconnecting');
+        return [];
+      }
+      if (!Array.isArray(data)) return [];
 
       const parsed: PatientLabRecord[] = [];
       for (const row of data) {
@@ -749,7 +799,8 @@ export default function ClientLabPortal() {
         }
       }
       return parsed;
-    } catch {
+    } catch (err) {
+      console.error('Cloud fetch exception:', err);
       return [];
     }
   }
@@ -834,6 +885,8 @@ export default function ClientLabPortal() {
     if (!targetLabId && !targetUser) return;
 
     const supabase = getSupabase();
+    setLiveSyncStatus('connecting');
+
     const channel = supabase
       .channel(`lab-patients-live-${targetLabId || targetUser}`)
       .on(
@@ -878,10 +931,59 @@ export default function ClientLabPortal() {
           });
         }
       )
-      .subscribe();
+      .subscribe((status: string) => {
+        if (status === 'SUBSCRIBED') {
+          setLiveSyncStatus('live');
+        } else if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          setLiveSyncStatus('reconnecting');
+        }
+      });
 
     return () => {
       void supabase.removeChannel(channel);
+    };
+  }, [authChecking, labId, labUsername]);
+
+  useEffect(() => {
+    if (authChecking || typeof window === 'undefined') return;
+
+    const pullLatest = async () => {
+      const activeLocal = JSON.parse(localStorage.getItem('drn_active_lab') || 'null');
+      const targetLabId = String(labId || activeLocal?.id || '').trim();
+      const targetUser = String(
+        labUsername || activeLocal?.username || activeLocal?.email || ''
+      )
+        .trim()
+        .toLowerCase();
+      if (!targetLabId && !targetUser) return;
+
+      const cloudPatients = await fetchPatientsFromCloud(targetLabId, targetUser);
+      if (cloudPatients.length > 0) {
+        setPatients((prev) => {
+          const merged = mergePatientLists(cloudPatients, prev);
+          safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(merged));
+          return merged;
+        });
+      }
+    };
+
+    const onFocusOrOnline = () => {
+      if (document.visibilityState === 'visible') {
+        void pullLatest();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    document.addEventListener('visibilitychange', onFocusOrOnline);
+    return () => {
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+      document.removeEventListener('visibilitychange', onFocusOrOnline);
     };
   }, [authChecking, labId, labUsername]);
 
@@ -1016,6 +1118,12 @@ export default function ClientLabPortal() {
 
         const cachedOverrides = localStorage.getItem('drn_price_overrides');
         if (cachedOverrides) setPriceOverrides(JSON.parse(cachedOverrides));
+
+        const cachedTestOverrides = localStorage.getItem('drn_test_overrides_v1');
+        if (cachedTestOverrides) setTestOverrides(JSON.parse(cachedTestOverrides));
+
+        const cachedDeletedTestIds = localStorage.getItem('drn_deleted_test_ids_v1');
+        if (cachedDeletedTestIds) setDeletedTestIds(JSON.parse(cachedDeletedTestIds));
 
         const cachedBranding = localStorage.getItem('drn_lab_branding_v1');
         if (cachedBranding) {
@@ -1457,7 +1565,50 @@ export default function ClientLabPortal() {
     });
   }
 
-  function handleWhatsAppShare(patient: PatientLabRecord) {
+  async function openWhatsAppLinkShare(patient: PatientLabRecord) {
+    let token = (patient as PatientLabRecord & { report_token?: string }).report_token;
+
+    try {
+      const supabase = getSupabase();
+      if (!token) {
+        const { data: row } = await supabase
+          .from('lab_patients')
+          .select('report_token')
+          .eq('id', String(patient.id))
+          .maybeSingle();
+
+        token = row?.report_token || crypto.randomUUID();
+        await supabase
+          .from('lab_patients')
+          .update({ report_token: token })
+          .eq('id', String(patient.id));
+      }
+    } catch {
+      // Fallback to direct PDF share if offline
+    }
+
+    if (token && typeof window !== 'undefined') {
+      const baseUrl = window.location.origin;
+      const reportUrl = `${baseUrl}/report/${token}`;
+      const cleanPhone = (patient.phone || '').replace(/\D/g, '');
+      const waPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+      const labLabel = labProfile.print_lab_name || labProfile.lab_name;
+      const msg = `Hello ${patient.title} ${patient.patient_name}, your lab report (${patient.reg_no}) from ${labLabel} is ready. View / Download PDF: ${reportUrl}`;
+      const waUrl = waPhone
+        ? `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`
+        : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+      window.open(waUrl, '_blank', 'noopener,noreferrer');
+      setStatusBanner({
+        type: 'ok',
+        text: `WhatsApp opened with clickable report link for ${patient.patient_name}.`,
+      });
+      return;
+    }
+
+    sendWhatsAppPdfFile(patient);
+  }
+
+  function sendWhatsAppPdfFile(patient: PatientLabRecord) {
     const pdfName = shareReportPdfOnWhatsApp(
       patient,
       labProfile,
@@ -1466,9 +1617,13 @@ export default function ClientLabPortal() {
     if (pdfName) {
       setStatusBanner({
         type: 'ok',
-        text: `PDF "${pdfName}" generated & downloading — WhatsApp opened so you can attach the PDF directly.`,
+        text: `PDF "${pdfName}" generated & downloading — attach it in WhatsApp (or use Share sheet on mobile).`,
       });
     }
+  }
+
+  function handleWhatsAppShare(patient: PatientLabRecord) {
+    setWhatsappSharePatient(patient);
   }
 
   function toggleTestInBilling(item: DiagnosticTestItem) {
@@ -1788,14 +1943,85 @@ export default function ClientLabPortal() {
     });
   }
 
+  function handleAddParameterToEditor() {
+    const newParam: TestParameter = {
+      id: `param-${Date.now()}-${editPanelParamsDraft.length + 1}`,
+      name: `Parameter ${editPanelParamsDraft.length + 1}`,
+      unit: '',
+      referenceText: 'Normal',
+    };
+    setEditPanelParamsDraft((prev) => [...prev, newParam]);
+    setConfirmDeleteParamIdx(null);
+  }
+
+  function handleRemoveParameterFromEditor(idx: number) {
+    setEditPanelParamsDraft((prev) => prev.filter((_, i) => i !== idx));
+    setConfirmDeleteParamIdx(null);
+  }
+
+  function handleDeleteSelectedPanel() {
+    if (!editPriceTestId) return;
+    const target = catalogTests.find((t) => t.id === editPriceTestId);
+    const targetName = target?.name || editPriceTestId;
+
+    const nextCustom = customTests.filter((t) => t.id !== editPriceTestId);
+    setCustomTests(nextCustom);
+    safeSetLocalStorage('drn_custom_tests', JSON.stringify(nextCustom));
+
+    const isBuiltIn = ALL_DIAGNOSTIC_TESTS.some((t) => t.id === editPriceTestId);
+    if (isBuiltIn && !deletedTestIds.includes(editPriceTestId)) {
+      const nextDeleted = [...deletedTestIds, editPriceTestId];
+      setDeletedTestIds(nextDeleted);
+      safeSetLocalStorage('drn_deleted_test_ids_v1', JSON.stringify(nextDeleted));
+    }
+
+    const nextOverrides = { ...priceOverrides };
+    delete nextOverrides[editPriceTestId];
+    setPriceOverrides(nextOverrides);
+    safeSetLocalStorage('drn_price_overrides', JSON.stringify(nextOverrides));
+
+    const nextTestOverrides = { ...testOverrides };
+    delete nextTestOverrides[editPriceTestId];
+    setTestOverrides(nextTestOverrides);
+    safeSetLocalStorage('drn_test_overrides_v1', JSON.stringify(nextTestOverrides));
+
+    setSelectedTests((prev) => prev.filter((t) => t.id !== editPriceTestId));
+    setEditPriceTestId('');
+    setEditPriceValue('');
+    setEditPanelNameInput('');
+    setEditPanelParamsDraft([]);
+    setConfirmDeleteParamIdx(null);
+    setConfirmDeletePanel(false);
+    setStatusBanner({ type: 'ok', text: `Deleted panel "${targetName}" from catalog.` });
+  }
+
   function handleSaveCatalogPriceOverride() {
     if (!editPriceTestId) return;
     const val = Number(editPriceValue);
     if (Number.isNaN(val) || val < 0) return;
+
+    const cleanName = editPanelNameInput.trim();
     const nextOverrides = { ...priceOverrides, [editPriceTestId]: val };
     setPriceOverrides(nextOverrides);
     safeSetLocalStorage('drn_price_overrides', JSON.stringify(nextOverrides));
-    setStatusBanner({ type: 'ok', text: `Updated test price to ₹${val}.` });
+
+    const nextTestOverrides = {
+      ...testOverrides,
+      [editPriceTestId]: {
+        name: cleanName || undefined,
+        price: val,
+        parameters: editPanelParamsDraft,
+      },
+    };
+    setTestOverrides(nextTestOverrides);
+    safeSetLocalStorage('drn_test_overrides_v1', JSON.stringify(nextTestOverrides));
+
+    setConfirmDeleteParamIdx(null);
+    setConfirmDeletePanel(false);
+    setStatusBanner({
+      type: 'ok',
+      text: `Updated panel name, price (₹${val}), parameters & reference ranges.`,
+    });
   }
 
   function openResultEntryModal(patient: PatientLabRecord) {
@@ -2147,6 +2373,17 @@ export default function ClientLabPortal() {
       });
   }, [patients, historyDateFilter, historySearch]);
 
+  const groupedHistoryByDate = useMemo(() => {
+    const map = new Map<string, PatientLabRecord[]>();
+    for (const p of archivedPatients) {
+      const d = p.visit_date || 'Unknown Date';
+      const list = map.get(d) || [];
+      list.push(p);
+      map.set(d, list);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [archivedPatients]);
+
   const referralRows = useMemo(() => {
     const map: Record<
       string,
@@ -2320,13 +2557,28 @@ export default function ClientLabPortal() {
         )}
 
         <header className="bg-slate-900/95 border border-blue-900/60 rounded-2xl p-4 md:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 shadow-2xl">
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
               <h1 className="text-xl md:text-2xl font-extrabold text-white tracking-tight">
                 {labProfile.print_lab_name || labProfile.lab_name}
               </h1>
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-950 border border-blue-600 text-blue-200">
                 DRN DIGITAL LAB LIMS
+              </span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-xs font-bold border ${
+                  liveSyncStatus === 'live'
+                    ? 'bg-emerald-950 border-emerald-500/70 text-emerald-300'
+                    : liveSyncStatus === 'reconnecting'
+                    ? 'bg-amber-950 border-amber-500/70 text-amber-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-300'
+                }`}
+              >
+                {liveSyncStatus === 'live'
+                  ? '● Live Sync'
+                  : liveSyncStatus === 'reconnecting'
+                  ? '↻ Reconnecting Sync'
+                  : '◌ Connecting Sync'}
               </span>
               <span
                 className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border ${
@@ -2345,12 +2597,12 @@ export default function ClientLabPortal() {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {planTier === 'pro' && !isSubscriptionExpired ? (
               <Link
                 href="/b2b"
                 style={TOP_UTILITY_BLUE_STYLE}
-                className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02]"
+                className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02] whitespace-nowrap"
               >
                 + B2B Registration &amp; Ledger
               </Link>
@@ -2359,7 +2611,7 @@ export default function ClientLabPortal() {
                 type="button"
                 onClick={() => openUpgradeModal('pro')}
                 style={ORANGE_PACKAGE_PILL_STYLE}
-                className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white transition-transform hover:scale-[1.02]"
+                className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white transition-transform hover:scale-[1.02] whitespace-nowrap"
               >
                 🔒 B2B (Upgrade to Pro)
               </button>
@@ -2369,7 +2621,7 @@ export default function ClientLabPortal() {
               type="button"
               onClick={() => openUpgradeModal(planTier === 'pro' ? 'pro' : 'starter')}
               style={isSubscriptionExpired ? RED_BLACK_RADIANT_BTN_STYLE : TOP_UTILITY_BLUE_STYLE}
-              className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02]"
+              className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02] whitespace-nowrap"
             >
               {isSubscriptionExpired
                 ? '0d Left — Compulsory Subscribe'
@@ -2379,7 +2631,7 @@ export default function ClientLabPortal() {
             <button
               type="button"
               onClick={handleLogout}
-              className="btn-radiant-danger px-3.5 py-2 rounded-xl text-xs font-bold text-white"
+              className="btn-radiant-danger px-3.5 py-2 rounded-xl text-xs font-bold text-white whitespace-nowrap"
             >
               Logout
             </button>
@@ -2419,7 +2671,7 @@ export default function ClientLabPortal() {
           </div>
         ) : (
           <>
-            <nav className="flex items-center justify-between gap-1.5 overflow-x-auto bg-slate-900/80 border border-slate-800 rounded-2xl p-2">
+            <nav className="flex items-center justify-start lg:justify-between gap-2 overflow-x-auto bg-slate-900/80 border border-slate-800 rounded-2xl p-2">
               {navItems.map((tab) => (
                 <button
                   key={tab.id}
@@ -2428,7 +2680,7 @@ export default function ClientLabPortal() {
                   style={
                     tab.isSelected ? GREEN_BLACK_RADIANT_ACTIVE_STYLE : GREEN_BLACK_RADIANT_STYLE
                   }
-                  className="px-3 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                  className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
                 >
                   {tab.label}
                 </button>
@@ -3496,10 +3748,10 @@ export default function ClientLabPortal() {
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
                       <div>
                         <h2 className="text-lg font-bold text-white">
-                          Entire Patient Details Summary ({archivedPatients.length} Records)
+                          Patient Summary Details ({archivedPatients.length} Records)
                         </h2>
                         <p className="text-xs text-slate-400">
-                          Complete patient profile, contact, doctor/B2B, billing, payment status &amp; full parameter results.
+                          Date-wise list — click any patient name to open details, billing, results &amp; actions.
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-2">
@@ -3528,284 +3780,352 @@ export default function ClientLabPortal() {
                       </div>
                     </div>
 
-                    {archivedPatients.length === 0 ? (
+                    {groupedHistoryByDate.length === 0 ? (
                       <p className="text-sm text-slate-400">No patient records found.</p>
                     ) : (
-                      <div className="space-y-3">
-                        {archivedPatients.map((p) => {
-                          const isHistoryMenuOpen = openHistoryReportMenuId === p.id;
-                          const isExpanded = expandedSummaryPatientId === p.id;
+                      <div className="space-y-4">
+                        {groupedHistoryByDate.map(([dateKey, datePatients]) => {
+                          const isDateCollapsed = Boolean(collapsedHistoryDates[dateKey]);
+                          const dateTotal = datePatients.reduce(
+                            (sum, item) => sum + Number(item.net_payable || 0),
+                            0
+                          );
+
                           return (
                             <div
-                              key={p.id}
-                              className="bg-slate-950/95 border border-slate-800 rounded-xl p-4 space-y-3"
+                              key={dateKey}
+                              className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden"
                             >
-                              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                                <div className="space-y-1">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="font-mono text-xs font-bold text-blue-300 bg-blue-950/70 border border-blue-800 px-2 py-0.5 rounded">
-                                      {p.reg_no}
-                                    </span>
-                                    <span className="text-xs font-semibold text-slate-400">
-                                      {p.visit_date}
-                                    </span>
-                                    <span className="font-extrabold text-white text-base">
-                                      {p.title} {p.patient_name}
-                                    </span>
-                                    <span className="text-xs text-slate-300">
-                                      ({p.age} {p.age_unit} / {p.gender})
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-sky-300">
-                                      {p.patient_type}
-                                      {p.b2b_partner_name ? ` • ${p.b2b_partner_name}` : ''}
-                                    </span>
-                                  </div>
-                                  <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
-                                    <span>
-                                      <strong className="text-slate-300">Mobile:</strong>{' '}
-                                      {p.phone || '—'}
-                                    </span>
-                                    <span>
-                                      <strong className="text-slate-300">Address:</strong>{' '}
-                                      {p.address || '—'}
-                                    </span>
-                                    <span>
-                                      <strong className="text-slate-300">Ref. Doctor:</strong>{' '}
-                                      {p.referring_doctor || 'Self'}
-                                    </span>
-                                    <span>
-                                      <strong className="text-slate-300">Sample Status:</strong>{' '}
-                                      <span className="text-blue-300 font-semibold">
-                                        {p.sample_status}
-                                      </span>
-                                    </span>
-                                  </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCollapsedHistoryDates((prev) => ({
+                                    ...prev,
+                                    [dateKey]: !prev[dateKey],
+                                  }))
+                                }
+                                className="w-full px-4 py-3 bg-slate-900/95 hover:bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-3 text-left"
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <span className="text-xs font-black text-emerald-400">
+                                    {isDateCollapsed ? '▶' : '▼'}
+                                  </span>
+                                  <span className="font-mono text-sm font-extrabold text-white">
+                                    {dateKey}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-950 border border-blue-700 text-blue-200">
+                                    {datePatients.length}{' '}
+                                    {datePatients.length === 1 ? 'patient' : 'patients'}
+                                  </span>
                                 </div>
+                                <span className="text-xs font-bold text-emerald-300">
+                                  Day Total: ₹{dateTotal.toFixed(0)}
+                                </span>
+                              </button>
 
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <div className="text-xs bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5">
-                                    <span className="text-slate-400">Net:</span>{' '}
-                                    <strong className="text-white">
-                                      ₹{Number(p.net_payable || 0).toFixed(0)}
-                                    </strong>{' '}
-                                    • <span className="text-slate-400">Paid:</span>{' '}
-                                    <strong className="text-emerald-400">
-                                      ₹{Number(p.paid_amount || 0).toFixed(0)}
-                                    </strong>{' '}
-                                    • <span className="text-slate-400">Due:</span>{' '}
-                                    <strong className="text-amber-300">
-                                      ₹{Number(p.balance_due || 0).toFixed(0)}
-                                    </strong>{' '}
-                                    <span className="text-slate-400">
-                                      ({p.payment_mode} • {p.payment_status})
-                                    </span>
-                                  </div>
+                              {!isDateCollapsed && (
+                                <div className="divide-y divide-slate-800/80">
+                                  {datePatients.map((p, idx) => {
+                                    const isOpen = expandedSummaryPatientId === p.id;
+                                    const isHistoryMenuOpen = openHistoryReportMenuId === p.id;
 
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedSummaryPatientId(isExpanded ? null : p.id)
-                                    }
-                                    style={GREEN_BLACK_RADIANT_STYLE}
-                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white"
-                                  >
-                                    {isExpanded
-                                      ? 'Hide Full Summary ▲'
-                                      : 'View Full Summary ▼'}
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => openResultEntryModal(p)}
-                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                    className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
-                                  >
-                                    {p.results_entered ? 'EDIT / VIEW RESULT' : 'ENTER RESULT'}
-                                  </button>
-
-                                  <div className="relative">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setOpenHistoryReportMenuId(isHistoryMenuOpen ? null : p.id)
-                                      }
-                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                      className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-white"
-                                    >
-                                      A4 Report ▾
-                                    </button>
-
-                                    {isHistoryMenuOpen && (
-                                      <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-900 border border-blue-400/60 rounded-xl p-2 space-y-1.5 shadow-2xl text-left">
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenHistoryReportMenuId(null);
-                                            generateA4Report(p, labProfile, {
-                                              withLetterhead: true,
-                                              previousResults: getPreviousPatientResults(p),
-                                            });
-                                          }}
-                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/70 hover:bg-blue-700"
-                                        >
-                                          Print A4 (With Letterhead)
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenHistoryReportMenuId(null);
-                                            generateA4Report(p, labProfile, {
-                                              withLetterhead: false,
-                                              previousResults: getPreviousPatientResults(p),
-                                            });
-                                          }}
-                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/70 hover:bg-indigo-700"
-                                        >
-                                          Print A4 (Without Letterhead)
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenHistoryReportMenuId(null);
-                                            generateA4Report(p, labProfile, {
-                                              withLetterhead: true,
-                                              downloadOnly: true,
-                                              previousResults: getPreviousPatientResults(p),
-                                            });
-                                          }}
-                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                        >
-                                          Download A4 PDF (With Letterhead)
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenHistoryReportMenuId(null);
-                                            generateA4Report(p, labProfile, {
-                                              withLetterhead: false,
-                                              downloadOnly: true,
-                                              previousResults: getPreviousPatientResults(p),
-                                            });
-                                          }}
-                                          className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
-                                        >
-                                          Download A4 PDF (Without Letterhead)
-                                        </button>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => handleWhatsAppShare(p)}
-                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                    className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-white"
-                                  >
-                                    WhatsApp
-                                  </button>
-                                </div>
-                              </div>
-
-                              <div className="text-xs text-slate-300">
-                                <strong>Investigations ({p.tests.length}):</strong>{' '}
-                                {p.tests.map((t) => `${t.name} (₹${t.price})`).join(', ') || '—'}
-                              </div>
-
-                              {isExpanded && (
-                                <div className="mt-2 rounded-xl border border-slate-700 bg-slate-900/95 p-4 space-y-3">
-                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs border-b border-slate-800 pb-3">
-                                    <div>
-                                      <span className="text-slate-400 block">Subtotal / Discount</span>
-                                      <strong className="text-white">
-                                        ₹{Number(p.subtotal || 0).toFixed(2)} / -₹
-                                        {Number(p.discount || 0).toFixed(2)}
-                                      </strong>
-                                    </div>
-                                    <div>
-                                      <span className="text-slate-400 block">Net / Paid / Due</span>
-                                      <strong className="text-emerald-300">
-                                        ₹{Number(p.net_payable || 0).toFixed(2)} / ₹
-                                        {Number(p.paid_amount || 0).toFixed(2)} / ₹
-                                        {Number(p.balance_due || 0).toFixed(2)}
-                                      </strong>
-                                    </div>
-                                    <div>
-                                      <span className="text-slate-400 block">Sample Collected</span>
-                                      <strong className="text-slate-200">
-                                        {p.sample_collected_at
-                                          ? new Date(p.sample_collected_at).toLocaleString()
-                                          : p.visit_date}
-                                      </strong>
-                                    </div>
-                                    <div>
-                                      <span className="text-slate-400 block">Report Generated</span>
-                                      <strong className="text-slate-200">
-                                        {p.report_generated_at
-                                          ? new Date(p.report_generated_at).toLocaleString()
-                                          : 'Pending'}
-                                      </strong>
-                                    </div>
-                                  </div>
-
-                                  <div className="space-y-2">
-                                    <div className="text-xs font-bold uppercase text-blue-300">
-                                      Complete Parameter &amp; Result Summary
-                                    </div>
-                                    {p.tests.length === 0 ? (
-                                      <p className="text-xs text-slate-400">
-                                        No tests billed for this patient yet.
-                                      </p>
-                                    ) : (
-                                      p.tests.map((test) => (
-                                        <div
-                                          key={test.id}
-                                          className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1.5"
-                                        >
-                                          <div className="text-xs font-bold text-emerald-300">
-                                            {test.name} ({test.department} • {test.sampleType})
+                                    return (
+                                      <div key={p.id} className="p-3.5 space-y-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                                            <span className="text-xs font-mono text-slate-500 w-5">
+                                              {idx + 1}.
+                                            </span>
+                                            <span className="font-mono text-[11px] font-bold text-blue-300 bg-blue-950/70 border border-blue-800/80 px-2 py-0.5 rounded">
+                                              {p.reg_no}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setExpandedSummaryPatientId(isOpen ? null : p.id)
+                                              }
+                                              className="text-left font-extrabold text-sm sm:text-base text-emerald-300 hover:text-white underline-offset-4 hover:underline cursor-pointer"
+                                            >
+                                              {p.title} {p.patient_name}
+                                            </button>
+                                            <span className="text-xs text-slate-400">
+                                              ({p.age} {p.age_unit} / {p.gender})
+                                            </span>
                                           </div>
-                                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
-                                            {test.parameters.map((param) => {
-                                              const val = p.results?.[param.id] ?? '';
-                                              const flag = evaluateParameterFlag(
-                                                val,
-                                                param,
-                                                p.gender,
-                                                Number(p.age) || undefined
-                                              );
-                                              const isAbn = Boolean(val) && flag !== 'N';
-                                              return (
-                                                <div
-                                                  key={param.id}
-                                                  className={`rounded px-2.5 py-1.5 border flex items-center justify-between gap-2 ${
-                                                    isAbn
-                                                      ? 'bg-red-950/60 border-red-500/60 text-white'
-                                                      : 'bg-slate-900 border-slate-800 text-slate-200'
-                                                  }`}
-                                                >
-                                                  <span className="truncate">{param.name}:</span>
-                                                  <span
-                                                    className={
-                                                      isAbn
-                                                        ? 'font-bold shrink-0 text-white'
-                                                        : 'font-normal shrink-0 text-slate-200'
-                                                    }
-                                                  >
-                                                    {val || 'Pending'} {param.unit}
-                                                    {isAbn && (
-                                                      <span className="ml-1.5 text-red-400 font-black">
-                                                        [{flag}]
-                                                      </span>
-                                                    )}
-                                                  </span>
-                                                </div>
-                                              );
-                                            })}
+
+                                          <div className="flex items-center gap-2 text-xs">
+                                            <span className="px-2.5 py-1 rounded-full bg-slate-900 border border-slate-700 text-slate-200 font-semibold">
+                                              Net ₹{Number(p.net_payable || 0).toFixed(0)} •{' '}
+                                              <span
+                                                className={
+                                                  p.payment_status === 'Paid'
+                                                    ? 'text-emerald-400'
+                                                    : 'text-amber-300'
+                                                }
+                                              >
+                                                {p.payment_status}
+                                              </span>
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setExpandedSummaryPatientId(isOpen ? null : p.id)
+                                              }
+                                              className="text-xs font-bold text-slate-400 hover:text-white px-2 py-1"
+                                            >
+                                              {isOpen ? 'Close ▲' : 'Open ▼'}
+                                            </button>
                                           </div>
                                         </div>
-                                      ))
-                                    )}
-                                  </div>
+
+                                        {isOpen && (
+                                          <div className="rounded-xl border border-slate-700/90 bg-slate-900/95 p-4 space-y-3">
+                                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                                              <div className="text-xs text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+                                                <span>
+                                                  <strong className="text-slate-400">Type:</strong>{' '}
+                                                  {p.patient_type}
+                                                  {p.b2b_partner_name
+                                                    ? ` • ${p.b2b_partner_name}`
+                                                    : ''}
+                                                </span>
+                                                <span>
+                                                  <strong className="text-slate-400">Mobile:</strong>{' '}
+                                                  {p.phone || '—'}
+                                                </span>
+                                                <span>
+                                                  <strong className="text-slate-400">Address:</strong>{' '}
+                                                  {p.address || '—'}
+                                                </span>
+                                                <span>
+                                                  <strong className="text-slate-400">Doctor:</strong>{' '}
+                                                  {p.referring_doctor || 'Self'}
+                                                </span>
+                                                <span>
+                                                  <strong className="text-slate-400">Status:</strong>{' '}
+                                                  <span className="text-blue-300 font-semibold">
+                                                    {p.sample_status}
+                                                  </span>
+                                                </span>
+                                              </div>
+
+                                              <div className="flex flex-wrap items-center gap-2">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => openResultEntryModal(p)}
+                                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                                  className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap"
+                                                >
+                                                  {p.results_entered
+                                                    ? 'EDIT / VIEW RESULT'
+                                                    : 'ENTER RESULT'}
+                                                </button>
+
+                                                <div className="relative">
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      setOpenHistoryReportMenuId(
+                                                        isHistoryMenuOpen ? null : p.id
+                                                      )
+                                                    }
+                                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                                    className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-white"
+                                                  >
+                                                    A4 Report ▾
+                                                  </button>
+
+                                                  {isHistoryMenuOpen && (
+                                                    <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-900 border border-blue-400/60 rounded-xl p-2 space-y-1.5 shadow-2xl text-left">
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                          setOpenHistoryReportMenuId(null);
+                                                          generateA4Report(p, labProfile, {
+                                                            withLetterhead: true,
+                                                            previousResults:
+                                                              getPreviousPatientResults(p),
+                                                          });
+                                                        }}
+                                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/70 hover:bg-blue-700"
+                                                      >
+                                                        Print A4 (With Letterhead)
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                          setOpenHistoryReportMenuId(null);
+                                                          generateA4Report(p, labProfile, {
+                                                            withLetterhead: false,
+                                                            previousResults:
+                                                              getPreviousPatientResults(p),
+                                                          });
+                                                        }}
+                                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/70 hover:bg-indigo-700"
+                                                      >
+                                                        Print A4 (Without Letterhead)
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                          setOpenHistoryReportMenuId(null);
+                                                          generateA4Report(p, labProfile, {
+                                                            withLetterhead: true,
+                                                            downloadOnly: true,
+                                                            previousResults:
+                                                              getPreviousPatientResults(p),
+                                                          });
+                                                        }}
+                                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                                      >
+                                                        Download A4 PDF (With Letterhead)
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                          setOpenHistoryReportMenuId(null);
+                                                          generateA4Report(p, labProfile, {
+                                                            withLetterhead: false,
+                                                            downloadOnly: true,
+                                                            previousResults:
+                                                              getPreviousPatientResults(p),
+                                                          });
+                                                        }}
+                                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                                      >
+                                                        Download A4 PDF (Without Letterhead)
+                                                      </button>
+                                                    </div>
+                                                  )}
+                                                </div>
+
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleWhatsAppShare(p)}
+                                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                                  className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-white"
+                                                >
+                                                  WhatsApp
+                                                </button>
+                                              </div>
+                                            </div>
+
+                                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs border-b border-slate-800 pb-3">
+                                              <div>
+                                                <span className="text-slate-400 block">
+                                                  Subtotal / Discount
+                                                </span>
+                                                <strong className="text-white">
+                                                  ₹{Number(p.subtotal || 0).toFixed(2)} / -₹
+                                                  {Number(p.discount || 0).toFixed(2)}
+                                                </strong>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-400 block">
+                                                  Net / Paid / Due
+                                                </span>
+                                                <strong className="text-emerald-300">
+                                                  ₹{Number(p.net_payable || 0).toFixed(2)} / ₹
+                                                  {Number(p.paid_amount || 0).toFixed(2)} / ₹
+                                                  {Number(p.balance_due || 0).toFixed(2)}
+                                                </strong>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-400 block">
+                                                  Sample Collected
+                                                </span>
+                                                <strong className="text-slate-200">
+                                                  {p.sample_collected_at
+                                                    ? new Date(p.sample_collected_at).toLocaleString()
+                                                    : p.visit_date}
+                                                </strong>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-400 block">
+                                                  Report Generated
+                                                </span>
+                                                <strong className="text-slate-200">
+                                                  {p.report_generated_at
+                                                    ? new Date(p.report_generated_at).toLocaleString()
+                                                    : 'Pending'}
+                                                </strong>
+                                              </div>
+                                            </div>
+
+                                            <div className="text-xs text-slate-300">
+                                              <strong>Investigations ({p.tests.length}):</strong>{' '}
+                                              {p.tests
+                                                .map((t) => `${t.name} (₹${t.price})`)
+                                                .join(', ') || '—'}
+                                            </div>
+
+                                            <div className="space-y-2">
+                                              <div className="text-xs font-bold uppercase text-blue-300">
+                                                Complete Parameter &amp; Result Summary
+                                              </div>
+                                              {p.tests.length === 0 ? (
+                                                <p className="text-xs text-slate-400">
+                                                  No tests billed for this patient yet.
+                                                </p>
+                                              ) : (
+                                                p.tests.map((test) => (
+                                                  <div
+                                                    key={test.id}
+                                                    className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1.5"
+                                                  >
+                                                    <div className="text-xs font-bold text-emerald-300">
+                                                      {test.name} ({test.department} •{' '}
+                                                      {test.sampleType})
+                                                    </div>
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                                                      {test.parameters.map((param) => {
+                                                        const val = p.results?.[param.id] ?? '';
+                                                        const flag = evaluateParameterFlag(
+                                                          val,
+                                                          param,
+                                                          p.gender,
+                                                          Number(p.age) || undefined
+                                                        );
+                                                        const isAbn = Boolean(val) && flag !== 'N';
+                                                        return (
+                                                          <div
+                                                            key={param.id}
+                                                            className={`rounded px-2.5 py-1.5 border flex items-center justify-between gap-2 ${
+                                                              isAbn
+                                                                ? 'bg-red-950/60 border-red-500/60 text-white'
+                                                                : 'bg-slate-900 border-slate-800 text-slate-200'
+                                                            }`}
+                                                          >
+                                                            <span className="truncate">
+                                                              {param.name}:
+                                                            </span>
+                                                            <span
+                                                              className={
+                                                                isAbn
+                                                                  ? 'font-bold shrink-0 text-white'
+                                                                  : 'font-normal shrink-0 text-slate-200'
+                                                              }
+                                                            >
+                                                              {val || 'Pending'} {param.unit}
+                                                              {isAbn && (
+                                                                <span className="ml-1.5 text-red-400 font-black">
+                                                                  [{flag}]
+                                                                </span>
+                                                              )}
+                                                            </span>
+                                                          </div>
+                                                        );
+                                                      })}
+                                                    </div>
+                                                  </div>
+                                                ))
+                                              )}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>
@@ -4793,7 +5113,11 @@ export default function ClientLabPortal() {
                 </h3>
                 <button
                   type="button"
-                  onClick={() => setShowAddPanelModal(false)}
+                  onClick={() => {
+                    setConfirmDeleteParamIdx(null);
+                    setConfirmDeletePanel(false);
+                    setShowAddPanelModal(false);
+                  }}
                   className="btn-radiant-danger px-3 py-1 rounded-lg text-xs font-bold text-white"
                 >
                   ✕
@@ -4802,19 +5126,27 @@ export default function ClientLabPortal() {
 
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
                 <div className="text-xs font-bold text-blue-300 uppercase">
-                  Edit Existing Test / Panel Price
+                  Edit Existing Test / Panel (Name, Price, Parameters &amp; Ref Ranges)
                 </div>
+
                 <div className="flex flex-col sm:flex-row gap-2">
                   <select
                     value={editPriceTestId}
                     onChange={(e) => {
-                      setEditPriceTestId(e.target.value);
-                      const found = catalogTests.find((x) => x.id === e.target.value);
+                      const nextId = e.target.value;
+                      setEditPriceTestId(nextId);
+                      setConfirmDeleteParamIdx(null);
+                      setConfirmDeletePanel(false);
+                      const found = catalogTests.find((x) => x.id === nextId);
                       setEditPriceValue(found ? String(found.price) : '');
+                      setEditPanelNameInput(found ? found.name : '');
+                      setEditPanelParamsDraft(
+                        found ? found.parameters.map((p) => ({ ...p })) : []
+                      );
                     }}
                     className={INPUT_FIELD_CLASS}
                   >
-                    <option value="">-- Select Test to Change Price --</option>
+                    <option value="">-- Select Test / Panel to Edit --</option>
                     {catalogTests.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.name} (Current: ₹{t.price})
@@ -4828,15 +5160,189 @@ export default function ClientLabPortal() {
                     placeholder="New ₹"
                     className="w-28 rounded-lg bg-slate-900 border border-slate-600 px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-400"
                   />
-                  <button
-                    type="button"
-                    onClick={handleSaveCatalogPriceOverride}
-                    style={GREEN_BLACK_RADIANT_STYLE}
-                    className="px-4 py-2 rounded-lg text-xs font-bold text-white"
-                  >
-                    Update Price
-                  </button>
                 </div>
+
+                {editPriceTestId && (
+                  <div className="space-y-3 pt-2 border-t border-slate-800">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-blue-300 mb-1">
+                        Panel / Test Name
+                      </label>
+                      <input
+                        type="text"
+                        value={editPanelNameInput}
+                        onChange={(e) => setEditPanelNameInput(e.target.value)}
+                        placeholder="Panel / Test Name"
+                        className={INPUT_FIELD_CLASS}
+                      />
+                    </div>
+
+                    <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[11px] font-bold text-slate-300">
+                          Parameters &amp; Reference Ranges ({editPanelParamsDraft.length})
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAddParameterToEditor}
+                          style={GREEN_BLACK_RADIANT_STYLE}
+                          className="px-3 py-1 rounded-lg text-[11px] font-extrabold text-white"
+                        >
+                          + Add Parameter
+                        </button>
+                      </div>
+
+                      {editPanelParamsDraft.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-slate-700 p-3 text-center text-xs text-slate-400">
+                          No parameters in this panel. Click &ldquo;+ Add Parameter&rdquo; to add one.
+                        </div>
+                      ) : (
+                        editPanelParamsDraft.map((param, idx) => {
+                          const isConfirmingThisParam = confirmDeleteParamIdx === idx;
+                          return (
+                            <div
+                              key={param.id || idx}
+                              className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 bg-slate-900 border border-slate-700 rounded-lg p-2 items-center"
+                            >
+                              <input
+                                type="text"
+                                value={param.name}
+                                onChange={(e) => {
+                                  const next = [...editPanelParamsDraft];
+                                  next[idx] = { ...next[idx], name: e.target.value };
+                                  setEditPanelParamsDraft(next);
+                                }}
+                                placeholder="Parameter Name"
+                                className="sm:col-span-3 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white"
+                              />
+                              <input
+                                type="text"
+                                value={param.unit || ''}
+                                onChange={(e) => {
+                                  const next = [...editPanelParamsDraft];
+                                  next[idx] = { ...next[idx], unit: e.target.value };
+                                  setEditPanelParamsDraft(next);
+                                }}
+                                placeholder="Unit"
+                                className="sm:col-span-2 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white"
+                              />
+                              <input
+                                type="text"
+                                value={param.referenceText || ''}
+                                onChange={(e) => {
+                                  const next = [...editPanelParamsDraft];
+                                  next[idx] = { ...next[idx], referenceText: e.target.value };
+                                  setEditPanelParamsDraft(next);
+                                }}
+                                placeholder="Ref Range (e.g. 70 - 110)"
+                                className="sm:col-span-3 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white"
+                              />
+                              <div className="sm:col-span-2 flex gap-1">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={param.maleMin ?? ''}
+                                  onChange={(e) => {
+                                    const v =
+                                      e.target.value === '' ? undefined : Number(e.target.value);
+                                    const next = [...editPanelParamsDraft];
+                                    next[idx] = { ...next[idx], maleMin: v, femaleMin: v };
+                                    setEditPanelParamsDraft(next);
+                                  }}
+                                  placeholder="Min"
+                                  className="w-1/2 rounded bg-slate-950 border border-slate-700 px-1.5 py-1 text-[11px] text-white"
+                                />
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={param.maleMax ?? ''}
+                                  onChange={(e) => {
+                                    const v =
+                                      e.target.value === '' ? undefined : Number(e.target.value);
+                                    const next = [...editPanelParamsDraft];
+                                    next[idx] = { ...next[idx], maleMax: v, femaleMax: v };
+                                    setEditPanelParamsDraft(next);
+                                  }}
+                                  placeholder="Max"
+                                  className="w-1/2 rounded bg-slate-950 border border-slate-700 px-1.5 py-1 text-[11px] text-white"
+                                />
+                              </div>
+                              <div className="sm:col-span-2 flex justify-end gap-1">
+                                {isConfirmingThisParam ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveParameterFromEditor(idx)}
+                                      style={RED_BLACK_RADIANT_BTN_STYLE}
+                                      className="px-2 py-1 rounded text-[10px] font-extrabold text-white"
+                                    >
+                                      Confirm?
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteParamIdx(null)}
+                                      className="px-1.5 py-1 rounded text-[10px] font-bold text-slate-300 bg-slate-800"
+                                    >
+                                      ✕
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteParamIdx(idx)}
+                                    className="px-2 py-1 rounded bg-red-950/90 border border-red-500/70 text-[10px] font-bold text-red-200 hover:bg-red-900"
+                                  >
+                                    Delete
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleSaveCatalogPriceOverride}
+                        style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                        className="px-5 py-2 rounded-lg text-xs font-extrabold text-white"
+                      >
+                        Save Panel Name, Price &amp; Reference Ranges
+                      </button>
+
+                      {confirmDeletePanel ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleDeleteSelectedPanel}
+                            style={RED_BLACK_RADIANT_BTN_STYLE}
+                            className="px-3.5 py-2 rounded-lg text-xs font-extrabold text-white"
+                          >
+                            Confirm Delete Panel?
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeletePanel(false)}
+                            className="px-2.5 py-2 rounded-lg text-xs font-bold text-slate-300 bg-slate-800"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeletePanel(true)}
+                          style={RED_BLACK_RADIANT_BTN_STYLE}
+                          className="px-4 py-2 rounded-lg text-xs font-extrabold text-white"
+                        >
+                          Delete Panel
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <form
@@ -5011,6 +5517,60 @@ export default function ClientLabPortal() {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {whatsappSharePatient && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+            <div className="bg-slate-900 border border-emerald-500/70 rounded-2xl p-6 max-w-md w-full space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <h3 className="text-base font-extrabold text-white">
+                  Share Report on WhatsApp — {whatsappSharePatient.reg_no}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setWhatsappSharePatient(null)}
+                  className="btn-radiant-danger px-2.5 py-1 rounded text-xs font-bold text-white"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-300">
+                Patient:{' '}
+                <strong>
+                  {whatsappSharePatient.title} {whatsappSharePatient.patient_name}
+                </strong>
+              </p>
+
+              <div className="grid grid-cols-1 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = whatsappSharePatient;
+                    setWhatsappSharePatient(null);
+                    void openWhatsAppLinkShare(target);
+                  }}
+                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                  className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold text-white text-left"
+                >
+                  1. Send Link via WhatsApp (View / Download Page)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = whatsappSharePatient;
+                    setWhatsappSharePatient(null);
+                    sendWhatsAppPdfFile(target);
+                  }}
+                  style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                  className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold text-white text-left"
+                >
+                  2. Send PDF File (Download PDF + Share Sheet)
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

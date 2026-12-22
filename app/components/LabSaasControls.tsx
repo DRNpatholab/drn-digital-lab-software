@@ -44,6 +44,13 @@ const PARAMETER_ALIASES: Record<string, string[]> = {
   T4: ["t4"],
 };
 
+function formatOtpBanner(infoText: string, code: string): string {
+  if (process.env.NODE_ENV === "development") {
+    return `${infoText} (Dev OTP: ${code})`;
+  }
+  return infoText;
+}
+
 function extractRegisteredMobile(labObj: any): string {
   if (!labObj || typeof labObj !== "object") return "";
   const candidates = [
@@ -75,7 +82,6 @@ function extractRegisteredEmail(labObj: any): string {
   for (const val of candidates) {
     const clean = String(val ?? "").trim();
     if (!clean) continue;
-    // Never treat the login username as the registered OTP Gmail ID if a separate OTP email exists
     if (
       clean.toLowerCase() === loginUser &&
       (labObj.otp_email || labObj.gmail_id || labObj.registered_email)
@@ -291,7 +297,6 @@ export default function LabSaasControls({
   const [utrInput, setUtrInput] = useState("");
   const [utrStatus, setUtrStatus] = useState("");
 
-  // Change Password via Registered Mobile / Gmail OTP
   const [otpChannel, setOtpChannel] = useState<"mobile" | "email">("mobile");
   const [otpSent, setOtpSent] = useState(false);
   const [otpCodeInput, setOtpCodeInput] = useState("");
@@ -299,7 +304,6 @@ export default function LabSaasControls({
   const [otpStatusMsg, setOtpStatusMsg] = useState("");
   const [newPassword, setNewPassword] = useState("");
 
-  // Device Session Tracking & Limit Exceeded OTP Modal
   const [activeDevices, setActiveDevices] = useState<TrackedDeviceSession[]>([]);
   const [deviceModalOpen, setDeviceModalOpen] = useState(false);
   const [deviceModalReason, setDeviceModalReason] = useState<
@@ -475,7 +479,7 @@ export default function LabSaasControls({
       purpose: "DEVICE_ACCESS_OTP",
     });
     setDevOtpSent(true);
-    setDevStatusMsg(`${sent.infoText} (Demo OTP: ${sent.code})`);
+    setDevStatusMsg(formatOtpBanner(sent.infoText, sent.code));
   };
 
   const handleVerifyDeviceOtp = () => {
@@ -498,20 +502,18 @@ export default function LabSaasControls({
 
   const emitAnalyzerReadings = (incoming: Record<string, string>) => {
     if (Object.keys(incoming).length === 0) return;
-    setLiveReadings((prev) => {
-      const merged = { ...prev, ...incoming };
-      if (onAnalyzerReadings) onAnalyzerReadings(merged);
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(
-          new CustomEvent("drn-analyzer-readings", { detail: merged })
-        );
-        const filled = autoFillMatchingInputs(incoming);
-        if (filled > 0) {
-          setSerialLog(`Auto-filled ${filled} matching input field(s) on page.`);
-        }
+    const merged = { ...liveReadings, ...incoming };
+    setLiveReadings(merged);
+    if (onAnalyzerReadings) onAnalyzerReadings(merged);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("drn-analyzer-readings", { detail: merged })
+      );
+      const filled = autoFillMatchingInputs(incoming);
+      if (filled > 0) {
+        setSerialLog(`Auto-filled ${filled} matching input field(s) on page.`);
       }
-      return merged;
-    });
+    }
   };
 
   const handleSimulateSampleReadings = () => {
@@ -623,7 +625,7 @@ export default function LabSaasControls({
       }
     };
 
-    syncLabState();
+    void syncLabState();
 
     const onCustomUpdate = (e: any) => {
       if (e?.detail) {
@@ -667,7 +669,7 @@ export default function LabSaasControls({
       .subscribe();
 
     return () => {
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel);
     };
   }, [labData?.id]);
 
@@ -701,7 +703,7 @@ export default function LabSaasControls({
       .subscribe();
 
     return () => {
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel);
     };
   }, [labData?.id, labData?.machine_interface_active]);
 
@@ -792,8 +794,8 @@ export default function LabSaasControls({
     try {
       const nav: any = navigator;
       if (!nav.serial) {
-        alert(
-          "Please use Google Chrome or Microsoft Edge on PC for USB/COM Serial connection."
+        setSerialLog(
+          "Use Google Chrome or Microsoft Edge on PC for USB/COM Serial connection."
         );
         return;
       }
@@ -852,7 +854,7 @@ export default function LabSaasControls({
       purpose: "CHANGE_PASSWORD_SETTINGS",
     });
     setOtpSent(true);
-    setOtpStatusMsg(`${sent.infoText} (Demo OTP: ${sent.code})`);
+    setOtpStatusMsg(formatOtpBanner(sent.infoText, sent.code));
   };
 
   const handleVerifyPasswordOtp = () => {
@@ -1038,7 +1040,6 @@ export default function LabSaasControls({
         </div>
       )}
 
-      {/* New Device / Device Limit / Active Devices Modal */}
       {deviceModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
           <div className="w-full max-w-lg rounded-2xl border border-sky-500/40 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">

@@ -1137,7 +1137,13 @@ export function evaluateParameterFlag(
 
   if (isPositiveOrReactive) return 'POS';
 
-  const num = Number(cleaned);
+  const normalizedNumStr = cleaned.replace(/,/g, '.');
+  let num = Number(normalizedNumStr);
+  if (Number.isNaN(num)) {
+    const match = normalizedNumStr.match(/-?\d+(\.\d+)?/);
+    if (!match) return 'N';
+    num = Number(match[0]);
+  }
   if (Number.isNaN(num)) return 'N';
 
   if (param.criticalLow !== undefined && num <= param.criticalLow) return 'CRIT_L';
