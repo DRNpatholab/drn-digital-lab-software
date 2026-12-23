@@ -561,7 +561,7 @@ async function buildDirectPdfBlob(
 
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(10.2);
-        doc.setTextColor(30, 41, 59);
+        doc.setTextColor(0, 0, 0);
         doc.text(value, x + labelW + 1.5, baselineY);
       };
 
@@ -655,7 +655,7 @@ async function buildDirectPdfBlob(
       return y + 8.4;
     };
 
-    const bottomLimitY = pageH - 36;
+    const bottomLimitY = pageH - 115;
     let simPage = 1;
     let simY = drawPageHeaderAndFooter(1, 1);
     for (const it of items) {
@@ -766,31 +766,33 @@ async function buildDirectPdfBlob(
       }
     }
 
-    // Bottom-anchored END OF REPORT + black divider line + signatures
-    const sigAnchorY = pageH - 33;
-    if (y + 16 > sigAnchorY) {
+    // 1-inch (25.4mm) gap after last row -> divider line -> END OF REPORT -> 2-inch (50.8mm) gap -> signatures
+    const ruleY = Math.min(pageH - 92, y + 25.4);
+    if (ruleY > pageH - 42) {
       startNewPage();
     }
+    const finalRuleY = Math.min(pageH - 92, Math.max(85, y + 25.4));
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.5);
+    doc.line(marginX, finalRuleY, pageW - marginX, finalRuleY);
+
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(9);
     doc.setTextColor(0, 0, 0);
-    doc.text('- END OF REPORT -', pageW / 2, sigAnchorY - 12, { align: 'center' });
+    doc.text('- END OF REPORT -', pageW / 2, finalRuleY + 5, { align: 'center' });
 
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.5);
-    doc.line(marginX, sigAnchorY - 8, pageW - marginX, sigAnchorY - 8);
-
+    const sigY = Math.min(pageH - 28, finalRuleY + 50.8);
     doc.setLineWidth(0.35);
-    doc.line(marginX + 8, sigAnchorY, marginX + 68, sigAnchorY);
-    doc.line(pageW - marginX - 68, sigAnchorY, pageW - marginX - 8, sigAnchorY);
+    doc.line(marginX + 8, sigY, marginX + 68, sigY);
+    doc.line(pageW - marginX - 68, sigY, pageW - marginX - 8, sigY);
     doc.setFontSize(8.5);
-    doc.text((lab.tech_name || 'LAB TECHNOLOGIST').toUpperCase(), marginX + 38, sigAnchorY + 4, {
+    doc.text((lab.tech_name || 'LAB TECHNOLOGIST').toUpperCase(), marginX + 38, sigY + 4, {
       align: 'center',
     });
     doc.text(
       (lab.pathologist_name || 'CONSULTANT PATHOLOGIST').toUpperCase(),
       pageW - marginX - 38,
-      sigAnchorY + 4,
+      sigY + 4,
       { align: 'center' }
     );
 
@@ -1000,7 +1002,7 @@ export function buildA4ReportHtml(
     });
   });
 
-  const MAX_PAGE_WEIGHT = 20.5;
+  const MAX_PAGE_WEIGHT = 15.5;
   const pages: ReportRenderEntry[][] = [];
   let currentPage: ReportRenderEntry[] = [];
   let currentWeight = 0;
@@ -1066,20 +1068,20 @@ export function buildA4ReportHtml(
     <div style="border:1.5px solid #000000;border-radius:6px;padding:5px 9px;display:flex;justify-content:space-between;align-items:center;background:#f8fafc;gap:8px;width:100%;margin-bottom:5px;">
       <table style="width:78%;font-size:11px;line-height:1.4;border-collapse:collapse;color:#000000;">
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">PATIENT NAME:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.title)} ${upperText(patient.patient_name)}</span></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">REG / LAB ID:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.reg_no)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">PATIENT NAME:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${upperText(patient.title)} ${upperText(patient.patient_name)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">REG / LAB ID:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${upperText(patient.reg_no)}</span></td>
         </tr>
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">AGE / GENDER:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</span></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">SAMPLE COLLECTION DATE:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${sampleCollectionExact}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">AGE / GENDER:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${upperText(patient.age)} ${upperText(patient.age_unit)} / ${upperText(patient.gender)}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">SAMPLE COLLECTION DATE:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${sampleCollectionExact}</span></td>
         </tr>
         <tr>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">REFERRED BY:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.referring_doctor || 'SELF')}</span></td>
-          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">REPORT DATE:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${reportDateExact}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">REFERRED BY:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${upperText(patient.referring_doctor || 'SELF')}</span></td>
+          <td style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">REPORT DATE:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${reportDateExact}</span></td>
         </tr>
         ${
           patient.patient_type === 'B2B' && patient.b2b_partner_name
-            ? `<tr><td colspan="2" style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">B2B PARTNER:</strong> <span style="font-size:11px;font-weight:500;color:#334155;">${upperText(patient.b2b_partner_name)}</span></td></tr>`
+            ? `<tr><td colspan="2" style="padding:1.5px 6px;white-space:nowrap;"><strong style="font-size:11px;font-weight:900;color:#000000;">B2B PARTNER:</strong> <span style="font-size:11px;font-weight:600;color:#000000;">${upperText(patient.b2b_partner_name)}</span></td></tr>`
             : ''
         }
       </table>
@@ -1109,10 +1111,9 @@ export function buildA4ReportHtml(
       const endBlockHtml = isLastPage
         ? `
           <div class="report-end-block">
-            <div style="text-align:center;font-weight:800;font-size:10.5px;letter-spacing:1px;color:#000000;margin:0 0 8px 0;">
-              - END OF REPORT -
-            </div>
-            <div style="display:flex;justify-content:space-around;align-items:flex-end;gap:16px;flex-wrap:wrap;background:#ffffff;">
+            <div class="report-end-rule"></div>
+            <div class="report-end-label">- END OF REPORT -</div>
+            <div class="report-sig-row">
               ${sigColumnsHtml}
             </div>
           </div>
@@ -1181,9 +1182,31 @@ export function buildA4ReportHtml(
       flex: 0 0 auto;
     }
     .report-end-block {
-      margin-top: auto;
+      margin-top: 1in;
+      width: 100%;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .report-end-rule {
+      width: 100%;
       border-top: 1.5px solid #000000;
-      padding-top: 8px;
+    }
+    .report-end-label {
+      text-align: center;
+      font-weight: 800;
+      font-size: 10.5px;
+      letter-spacing: 1px;
+      color: #000000;
+      margin-top: 6px;
+    }
+    .report-sig-row {
+      margin-top: 2in;
+      display: flex;
+      justify-content: space-around;
+      align-items: flex-end;
+      gap: 16px;
+      flex-wrap: wrap;
+      background: #ffffff;
     }
     .page-footer-gap {
       height: 0.35in;
