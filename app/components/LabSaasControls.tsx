@@ -12,6 +12,7 @@ import {
 export interface LabSaasControlsProps {
   onAnalyzerReadings?: (readings: Record<string, string>) => void;
   planTier?: string;
+  hideHeaderActions?: boolean;
 }
 
 interface TrackedDeviceSession {
@@ -20,6 +21,25 @@ interface TrackedDeviceSession {
   kind: "computer" | "mobile";
   lastActiveAt: string;
 }
+
+const BLUE_BLACK_RADIANT_STYLE: React.CSSProperties = {
+  background: "linear-gradient(135deg, #050811 0%, #0f172a 45%, #1d4ed8 100%)",
+  boxShadow: "0 0 12px rgba(29, 78, 216, 0.42)",
+  border: "1px solid rgba(96, 165, 250, 0.45)",
+};
+
+const BLUE_BLACK_RADIANT_ACTIVE_STYLE: React.CSSProperties = {
+  background: "linear-gradient(135deg, #090d16 0%, #172554 45%, #2563eb 100%)",
+  boxShadow:
+    "0 0 18px rgba(37, 99, 235, 0.78), 0 0 6px rgba(147, 197, 253, 0.55)",
+  border: "1.5px solid #93c5fd",
+};
+
+const RED_BLACK_RADIANT_BTN_STYLE: React.CSSProperties = {
+  background: "linear-gradient(135deg, #090608 0%, #7f1d1d 52%, #dc2626 100%)",
+  boxShadow: "0 0 14px rgba(220, 38, 38, 0.55)",
+  border: "1px solid rgba(248, 113, 113, 0.7)",
+};
 
 const PARAMETER_ALIASES: Record<string, string[]> = {
   GLU: ["glu", "glucose", "fbs", "rbs", "ppbs", "blood sugar", "sugar"],
@@ -276,9 +296,11 @@ function parseAnalyzerPayload(raw: string): Record<string, string> {
 export default function LabSaasControls({
   onAnalyzerReadings,
   planTier,
+  hideHeaderActions = false,
 }: LabSaasControlsProps) {
   const router = useRouter();
   const [labData, setLabData] = useState<any>(null);
+  const labDataRef = useRef<any>(null);
   const [masterCfg, setMasterCfg] = useState<any>({
     upi_id: "drndigitallab@upi",
     upi_qr_data_url: "",
@@ -319,6 +341,10 @@ export default function LabSaasControls({
   const [serialLog, setSerialLog] = useState("");
   const [liveReadings, setLiveReadings] = useState<Record<string, string>>({});
 
+  useEffect(() => {
+    labDataRef.current = labData;
+  }, [labData]);
+
   const currentDeviceId = getOrCreateDeviceId();
   const currentDeviceKind = detectCurrentDeviceKind();
   const currentDeviceLabel = detectCurrentDeviceLabel();
@@ -354,7 +380,7 @@ export default function LabSaasControls({
   };
 
   const completeCurrentDeviceLogin = (labObj?: any) => {
-    const targetLab = labObj || labData;
+    const targetLab = labObj || labDataRef.current;
     if (!targetLab) return;
     const list = readDevicesForLab(targetLab).filter(
       (d) => d.deviceId !== currentDeviceId
@@ -430,18 +456,19 @@ export default function LabSaasControls({
   };
 
   const handleRemoveDevice = (targetDeviceId: string) => {
-    if (!labData) return;
+    const targetLab = labDataRef.current;
+    if (!targetLab) return;
     if (!devOtpVerified) {
       setDevStatusMsg("Please verify OTP first before removing a device.");
       return;
     }
-    const filtered = readDevicesForLab(labData).filter(
+    const filtered = readDevicesForLab(targetLab).filter(
       (d) => d.deviceId !== targetDeviceId
     );
-    writeDevicesForLab(labData, filtered);
+    writeDevicesForLab(targetLab, filtered);
 
     const limits = getPlanDeviceLimits(
-      planTier || labData.plan || labData.plan_tier
+      planTier || targetLab.plan || targetLab.plan_tier
     );
     const sameKindCount = filtered.filter(
       (d) => d.kind === currentDeviceKind
@@ -450,7 +477,7 @@ export default function LabSaasControls({
       currentDeviceKind === "computer" ? limits.computers : limits.mobiles;
 
     if (sameKindCount < maxForKind) {
-      completeCurrentDeviceLogin(labData);
+      completeCurrentDeviceLogin(targetLab);
     } else {
       setDevStatusMsg(
         `Removed device. Still at ${sameKindCount}/${maxForKind} ${currentDeviceKind} limit—remove one more to log in.`
@@ -460,6 +487,7 @@ export default function LabSaasControls({
 
   const handleSendDeviceOtp = async (channel: "mobile" | "email") => {
     setDevOtpChannel(channel);
+    const targetLab = labDataRef.current;
     const dest = channel === "mobile" ? registeredMobile : registeredEmail;
     if (!dest) {
       setDevStatusMsg(
@@ -470,7 +498,7 @@ export default function LabSaasControls({
       return;
     }
     const key = `lab_dev:${String(
-      labData?.username || labData?.id || "default"
+      targetLab?.username || targetLab?.id || "default"
     ).toLowerCase()}`;
     const sent = await dispatchAccountOtp({
       accountKey: key,
@@ -483,8 +511,9 @@ export default function LabSaasControls({
   };
 
   const handleVerifyDeviceOtp = () => {
+    const targetLab = labDataRef.current;
     const key = `lab_dev:${String(
-      labData?.username || labData?.id || "default"
+      targetLab?.username || targetLab?.id || "default"
     ).toLowerCase()}`;
     if (!verifyAccountOtp(key, devOtpInput)) {
       setDevStatusMsg("Invalid or expired OTP.");
@@ -492,7 +521,7 @@ export default function LabSaasControls({
     }
     setDevOtpVerified(true);
     if (deviceModalReason === "new_device") {
-      completeCurrentDeviceLogin();
+      completeCurrentDeviceLogin(targetLab);
     } else {
       setDevStatusMsg(
         "OTP verified! Click 'Remove Device' on an existing device below to free a slot and log in."
@@ -570,6 +599,7 @@ export default function LabSaasControls({
               machineFlag === "0" ? false : unlocked,
           };
           setLabData(hydrated);
+          labDataRef.current = hydrated;
           registerOrCheckDeviceSession(hydrated, planTier);
         }
       } catch {
@@ -635,10 +665,28 @@ export default function LabSaasControls({
       }
     };
 
+    const onOpenDevices = () => {
+      setActiveDevices(readDevicesForLab(labDataRef.current));
+      setDeviceModalReason("manage");
+      setDevOtpSent(false);
+      setDevOtpVerified(false);
+      setDevOtpInput("");
+      setDevStatusMsg("");
+      setDeviceModalOpen(true);
+    };
+
+    const onOpenSettings = () => {
+      setSettingsOpen(true);
+    };
+
     window.addEventListener("drn-lab-plan-updated", onCustomUpdate);
+    window.addEventListener("drn-open-devices-modal", onOpenDevices);
+    window.addEventListener("drn-open-lab-settings", onOpenSettings);
     window.addEventListener("storage", readLocalLab);
     return () => {
       window.removeEventListener("drn-lab-plan-updated", onCustomUpdate);
+      window.removeEventListener("drn-open-devices-modal", onOpenDevices);
+      window.removeEventListener("drn-open-lab-settings", onOpenSettings);
       window.removeEventListener("storage", readLocalLab);
     };
   }, [planTier]);
@@ -923,94 +971,68 @@ export default function LabSaasControls({
 
   return (
     <div data-saas-controls="true">
-      <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 bg-slate-900 border-b border-slate-800">
-        {isMachineUnlocked && (
+      {!hideHeaderActions && (
+        <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 bg-slate-900 border-b border-slate-800">
+          {isMachineUnlocked && (
+            <button
+              type="button"
+              onClick={handleSimulateSampleReadings}
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="rounded-xl px-3 py-1.5 text-xs font-bold text-white"
+            >
+              🧪 Test Auto-Fill
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={handleSimulateSampleReadings}
-            className="rounded-xl border border-emerald-500/40 bg-emerald-950/60 px-3 py-1.5 text-xs font-bold text-emerald-300 hover:bg-emerald-900/60"
+            onClick={handleConnectWebSerial}
+            style={
+              isMachineUnlocked
+                ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                : BLUE_BLACK_RADIANT_STYLE
+            }
+            className="flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold uppercase text-white transition"
           >
-            🧪 Test Auto-Fill
+            <span>{isMachineUnlocked ? "🔌" : "🔒"}</span>
+            <span>
+              {isMachineUnlocked
+                ? "Connect Analyzer (USB/COM)"
+                : "Machine Interfacing (Subscribe)"}
+            </span>
           </button>
-        )}
 
-        <button
-          type="button"
-          onClick={handleConnectWebSerial}
-          className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold uppercase transition ${
-            isMachineUnlocked
-              ? "bg-emerald-600 text-white hover:bg-emerald-500"
-              : "border border-amber-500/50 bg-amber-950/50 text-amber-300 hover:bg-amber-900/50"
-          }`}
-        >
-          <span>{isMachineUnlocked ? "🔌" : "🔒"}</span>
-          <span>
-            {isMachineUnlocked
-              ? "Connect Analyzer (USB/COM)"
-              : "Machine Interfacing (Subscribe)"}
-          </span>
-        </button>
-
-        {isMachineUnlocked && (
-          <a
-            href="/drn_machine_bridge.py"
-            download="drn_machine_bridge.py"
-            className="rounded-xl border border-sky-500/40 bg-sky-950/60 px-3 py-1.5 text-xs font-bold text-sky-300 hover:bg-sky-900/60"
-          >
-            ⬇ Python COM Bridge
-          </a>
-        )}
-
-        <button
-          type="button"
-          onClick={() => {
-            setActiveDevices(readDevicesForLab(labData));
-            setDeviceModalReason("manage");
-            setDevOtpSent(false);
-            setDevOtpVerified(false);
-            setDevOtpInput("");
-            setDevStatusMsg("");
-            setDeviceModalOpen(true);
-          }}
-          className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-bold text-white hover:border-emerald-500"
-        >
-          <span>💻📱</span>
-          <span>Devices ({activeDevices.length})</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setSettingsOpen(true);
-            setOtpSent(false);
-            setOtpVerified(false);
-            setOtpStatusMsg("");
-          }}
-          className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-bold text-white hover:border-sky-500"
-        >
-          <span>⚙️</span>
-          <span>SETTINGS</span>
-        </button>
-      </div>
+          {isMachineUnlocked && (
+            <a
+              href="/drn_machine_bridge.py"
+              download="drn_machine_bridge.py"
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="rounded-xl px-3 py-1.5 text-xs font-bold text-white"
+            >
+              ⬇ Python COM Bridge
+            </a>
+          )}
+        </div>
+      )}
 
       {serialLog && (
-        <div className="bg-emerald-950/80 border-b border-emerald-500/40 px-4 py-1.5 text-[11px] text-emerald-300">
+        <div className="bg-blue-950/80 border-b border-blue-500/40 px-4 py-1.5 text-[11px] text-blue-200">
           {serialLog}
         </div>
       )}
 
       {Object.keys(liveReadings).length > 0 && (
-        <div className="bg-slate-900/95 border-b border-emerald-500/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="bg-slate-900/95 border-b border-blue-500/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-black uppercase text-emerald-400">
+            <span className="text-[11px] font-black uppercase text-sky-400">
               🧪 Live Analyzer Values:
             </span>
             {Object.entries(liveReadings).map(([code, val]) => (
               <span
                 key={code}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-950/70 px-2.5 py-1 text-xs font-bold text-white"
+                className="rounded-lg border border-blue-500/40 bg-blue-950/70 px-2.5 py-1 text-xs font-bold text-white"
               >
-                {code}: <strong className="text-emerald-300">{val}</strong>
+                {code}: <strong className="text-sky-300">{val}</strong>
               </span>
             ))}
           </div>
@@ -1018,21 +1040,24 @@ export default function LabSaasControls({
             <button
               type="button"
               onClick={() => autoFillMatchingInputs(liveReadings)}
-              className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-500"
+              style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+              className="rounded-lg px-3 py-1 text-[11px] font-bold text-white"
             >
               Auto-Fill Now
             </button>
             <button
               type="button"
               onClick={handleCopyReadings}
-              className="rounded-lg bg-sky-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-sky-500"
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="rounded-lg px-3 py-1 text-[11px] font-bold text-white"
             >
               Copy Values
             </button>
             <button
               type="button"
               onClick={() => setLiveReadings({})}
-              className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-300 hover:bg-slate-700"
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="rounded-lg px-2.5 py-1 text-[11px] font-bold text-white"
             >
               Clear
             </button>
@@ -1060,7 +1085,8 @@ export default function LabSaasControls({
                 <button
                   type="button"
                   onClick={() => setDeviceModalOpen(false)}
-                  className="rounded bg-slate-800 px-2.5 py-1 text-xs font-bold text-slate-300"
+                  style={BLUE_BLACK_RADIANT_STYLE}
+                  className="rounded-lg px-2.5 py-1 text-xs font-bold text-white"
                 >
                   ✕
                 </button>
@@ -1086,7 +1112,7 @@ export default function LabSaasControls({
                         <div className="font-bold text-white">
                           {dev.label}{" "}
                           {dev.deviceId === currentDeviceId && (
-                            <span className="ml-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                            <span className="ml-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300">
                               THIS DEVICE
                             </span>
                           )}
@@ -1098,7 +1124,8 @@ export default function LabSaasControls({
                       <button
                         type="button"
                         onClick={() => handleRemoveDevice(dev.deviceId)}
-                        className="rounded-lg bg-red-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-red-500"
+                        style={RED_BLACK_RADIANT_BTN_STYLE}
+                        className="rounded-lg px-3 py-1 text-[11px] font-bold text-white"
                       >
                         Remove Device
                       </button>
@@ -1116,11 +1143,14 @@ export default function LabSaasControls({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => handleSendDeviceOtp("mobile")}
-                    className={`rounded-lg py-1.5 text-[11px] font-bold border ${
+                    onClick={() => void handleSendDeviceOtp("mobile")}
+                    style={
                       devOtpChannel === "mobile"
-                        ? "bg-sky-600 border-sky-400 text-white"
-                        : "bg-slate-900 border-slate-700 text-slate-300"
+                        ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                        : BLUE_BLACK_RADIANT_STYLE
+                    }
+                    className={`rounded-lg py-1.5 text-[11px] font-bold text-white ${
+                      devOtpChannel === "mobile" ? "" : "opacity-75 hover:opacity-100"
                     }`}
                   >
                     Mobile OTP{" "}
@@ -1130,11 +1160,14 @@ export default function LabSaasControls({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleSendDeviceOtp("email")}
-                    className={`rounded-lg py-1.5 text-[11px] font-bold border ${
+                    onClick={() => void handleSendDeviceOtp("email")}
+                    style={
                       devOtpChannel === "email"
-                        ? "bg-sky-600 border-sky-400 text-white"
-                        : "bg-slate-900 border-slate-700 text-slate-300"
+                        ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                        : BLUE_BLACK_RADIANT_STYLE
+                    }
+                    className={`rounded-lg py-1.5 text-[11px] font-bold text-white ${
+                      devOtpChannel === "email" ? "" : "opacity-75 hover:opacity-100"
                     }`}
                   >
                     Gmail OTP{" "}
@@ -1159,7 +1192,8 @@ export default function LabSaasControls({
                     <button
                       type="button"
                       onClick={handleVerifyDeviceOtp}
-                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white"
+                      style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                      className="rounded-xl px-4 py-2 text-xs font-bold text-white"
                     >
                       Verify OTP
                     </button>
@@ -1169,7 +1203,7 @@ export default function LabSaasControls({
             )}
 
             {devStatusMsg && (
-              <p className="text-xs font-semibold text-emerald-300">
+              <p className="text-xs font-semibold text-sky-300">
                 {devStatusMsg}
               </p>
             )}
@@ -1178,7 +1212,8 @@ export default function LabSaasControls({
               <button
                 type="button"
                 onClick={() => completeCurrentDeviceLogin()}
-                className="w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold uppercase text-white hover:bg-emerald-500"
+                style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                className="w-full rounded-xl py-2.5 text-xs font-bold uppercase text-white"
               >
                 Continue Login on This Device
               </button>
@@ -1197,7 +1232,8 @@ export default function LabSaasControls({
               <button
                 type="button"
                 onClick={() => setUpgradeModalOpen(false)}
-                className="rounded bg-slate-800 px-2.5 py-1 text-xs font-bold text-slate-300"
+                style={BLUE_BLACK_RADIANT_STYLE}
+                className="rounded-lg px-2.5 py-1 text-xs font-bold text-white"
               >
                 ✕
               </button>
@@ -1207,10 +1243,13 @@ export default function LabSaasControls({
               <button
                 type="button"
                 onClick={() => setUpgradeCategory("simple")}
-                className={`rounded-lg py-2 text-xs font-bold ${
+                style={
                   upgradeCategory === "simple"
-                    ? "bg-indigo-600 text-white"
-                    : "bg-slate-800 text-slate-400"
+                    ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                    : BLUE_BLACK_RADIANT_STYLE
+                }
+                className={`rounded-lg py-2 text-xs font-bold text-white ${
+                  upgradeCategory === "simple" ? "" : "opacity-75 hover:opacity-100"
                 }`}
               >
                 Simple (₹{masterCfg.simple_yearly_price}/yr)
@@ -1218,10 +1257,13 @@ export default function LabSaasControls({
               <button
                 type="button"
                 onClick={() => setUpgradeCategory("pro")}
-                className={`rounded-lg py-2 text-xs font-bold ${
+                style={
                   upgradeCategory === "pro"
-                    ? "bg-sky-600 text-white"
-                    : "bg-slate-800 text-slate-400"
+                    ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                    : BLUE_BLACK_RADIANT_STYLE
+                }
+                className={`rounded-lg py-2 text-xs font-bold text-white ${
+                  upgradeCategory === "pro" ? "" : "opacity-75 hover:opacity-100"
                 }`}
               >
                 Pro Lab (₹{masterCfg.pro_yearly_price}/yr)
@@ -1229,10 +1271,13 @@ export default function LabSaasControls({
               <button
                 type="button"
                 onClick={() => setUpgradeCategory("credits")}
-                className={`rounded-lg py-2 text-xs font-bold ${
+                style={
                   upgradeCategory === "credits"
-                    ? "bg-amber-600 text-white"
-                    : "bg-slate-800 text-slate-400"
+                    ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                    : BLUE_BLACK_RADIANT_STYLE
+                }
+                className={`rounded-lg py-2 text-xs font-bold text-white ${
+                  upgradeCategory === "credits" ? "" : "opacity-75 hover:opacity-100"
                 }`}
               >
                 +{masterCfg.credits_pack_size} Credits (₹
@@ -1241,10 +1286,15 @@ export default function LabSaasControls({
               <button
                 type="button"
                 onClick={() => setUpgradeCategory("machine_interface")}
-                className={`rounded-lg py-2 text-xs font-bold ${
+                style={
                   upgradeCategory === "machine_interface"
-                    ? "bg-emerald-600 text-white"
-                    : "bg-slate-800 text-slate-400"
+                    ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                    : BLUE_BLACK_RADIANT_STYLE
+                }
+                className={`rounded-lg py-2 text-xs font-bold text-white ${
+                  upgradeCategory === "machine_interface"
+                    ? ""
+                    : "opacity-75 hover:opacity-100"
                 }`}
               >
                 Machine Sync (₹{masterCfg.machine_yearly_price}/yr)
@@ -1255,7 +1305,7 @@ export default function LabSaasControls({
               <p className="text-xs font-bold text-white">
                 {getSelectedPrice().label}
               </p>
-              <p className="text-2xl font-black text-emerald-400">
+              <p className="text-2xl font-black text-sky-300">
                 ₹{getSelectedPrice().amount.toLocaleString("en-IN")}
               </p>
               {upgradeCategory === "machine_interface" && (
@@ -1294,13 +1344,14 @@ export default function LabSaasControls({
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
               />
               {utrStatus && (
-                <p className="text-xs font-semibold text-emerald-400">
+                <p className="text-xs font-semibold text-sky-300">
                   {utrStatus}
                 </p>
               )}
               <button
                 type="submit"
-                className="w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold uppercase text-white hover:bg-emerald-500"
+                style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                className="w-full rounded-xl py-2.5 text-xs font-bold uppercase text-white"
               >
                 Submit UTR for Verification
               </button>
@@ -1314,12 +1365,14 @@ export default function LabSaasControls({
           <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-black uppercase text-sky-400">
-                ⚙️ Laboratory Account Settings
+                <span className="text-red-500 mr-1.5">⚙</span>Laboratory Account
+                Settings
               </h3>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(false)}
-                className="rounded bg-slate-800 px-2.5 py-1 text-xs font-bold text-slate-300"
+                style={BLUE_BLACK_RADIANT_STYLE}
+                className="rounded-lg px-2.5 py-1 text-xs font-bold text-white"
               >
                 ✕
               </button>
@@ -1328,7 +1381,7 @@ export default function LabSaasControls({
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs space-y-1">
               <p>
                 <span className="text-slate-400">Lab Name:</span>{" "}
-                <strong>{labData?.lab_name || "DRN Laboratory"}</strong>
+                <strong>{labData?.lab_name || "DRN LABORATORY"}</strong>
               </p>
               <p>
                 <span className="text-slate-400">
@@ -1340,7 +1393,7 @@ export default function LabSaasControls({
               </p>
               <p>
                 <span className="text-slate-400">Current Plan:</span>{" "}
-                <strong className="uppercase text-emerald-400">
+                <strong className="uppercase text-sky-300">
                   {effectivePlan || "Active"}
                 </strong>{" "}
                 (Valid till {labData?.expiry_date || "—"})
@@ -1374,7 +1427,8 @@ export default function LabSaasControls({
                 setSettingsOpen(false);
                 openPaymentPopup("pro");
               }}
-              className="w-full rounded-xl border border-sky-500/40 bg-sky-950/50 py-2.5 text-xs font-bold uppercase text-sky-300"
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="w-full rounded-xl py-2.5 text-xs font-bold uppercase text-white"
             >
               Renew Plan / Add Credits / Machine Interface
             </button>
@@ -1385,7 +1439,8 @@ export default function LabSaasControls({
                 setSettingsOpen(false);
                 openPaymentPopup("credits");
               }}
-              className="w-full rounded-xl border border-amber-500/40 bg-amber-950/40 py-2 text-xs font-bold uppercase text-amber-300"
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="w-full rounded-xl py-2 text-xs font-bold uppercase text-white"
             >
               + Buy Extra Enrollment Credits
             </button>
@@ -1401,11 +1456,14 @@ export default function LabSaasControls({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => handleSendPasswordOtp("mobile")}
-                  className={`rounded-lg py-1.5 text-[11px] font-bold border ${
+                  onClick={() => void handleSendPasswordOtp("mobile")}
+                  style={
                     otpChannel === "mobile"
-                      ? "bg-sky-600 border-sky-400 text-white"
-                      : "bg-slate-900 border-slate-700 text-slate-300"
+                      ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                      : BLUE_BLACK_RADIANT_STYLE
+                  }
+                  className={`rounded-lg py-1.5 text-[11px] font-bold text-white ${
+                    otpChannel === "mobile" ? "" : "opacity-75 hover:opacity-100"
                   }`}
                 >
                   Mobile OTP{" "}
@@ -1415,11 +1473,14 @@ export default function LabSaasControls({
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleSendPasswordOtp("email")}
-                  className={`rounded-lg py-1.5 text-[11px] font-bold border ${
+                  onClick={() => void handleSendPasswordOtp("email")}
+                  style={
                     otpChannel === "email"
-                      ? "bg-sky-600 border-sky-400 text-white"
-                      : "bg-slate-900 border-slate-700 text-slate-300"
+                      ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                      : BLUE_BLACK_RADIANT_STYLE
+                  }
+                  className={`rounded-lg py-1.5 text-[11px] font-bold text-white ${
+                    otpChannel === "email" ? "" : "opacity-75 hover:opacity-100"
                   }`}
                 >
                   Gmail OTP{" "}
@@ -1444,7 +1505,8 @@ export default function LabSaasControls({
                   <button
                     type="button"
                     onClick={handleVerifyPasswordOtp}
-                    className="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white"
+                    style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                    className="rounded-xl px-3.5 py-2 text-xs font-bold text-white"
                   >
                     Verify OTP
                   </button>
@@ -1452,7 +1514,7 @@ export default function LabSaasControls({
               )}
 
               {otpStatusMsg && (
-                <p className="text-[11px] font-semibold text-emerald-300">
+                <p className="text-[11px] font-semibold text-sky-300">
                   {otpStatusMsg}
                 </p>
               )}
@@ -1467,7 +1529,8 @@ export default function LabSaasControls({
                 />
                 <button
                   type="submit"
-                  className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold text-white"
+                  style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                  className="rounded-xl px-4 py-2 text-xs font-bold text-white"
                 >
                   Save
                 </button>
@@ -1477,7 +1540,8 @@ export default function LabSaasControls({
             <button
               type="button"
               onClick={handleLabLogout}
-              className="w-full rounded-xl bg-red-600 py-2.5 text-xs font-bold uppercase text-white hover:bg-red-500"
+              style={RED_BLACK_RADIANT_BTN_STYLE}
+              className="w-full rounded-xl py-2.5 text-xs font-bold uppercase text-white"
             >
               Logout
             </button>

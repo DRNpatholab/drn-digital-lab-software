@@ -40,12 +40,79 @@ function getSupabase(): SupabaseClient {
   return cachedSupabase;
 }
 
+function tenantKey(base: string, idOrUser?: string | null): string {
+  const safe = String(idOrUser || 'default')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_');
+  return `${base}__${safe}`;
+}
+
+function createEmptyBranding(labName = ''): LabBrandingConfig {
+  return {
+    lab_name: labName,
+    print_lab_name: labName,
+    lab_name_font: 'Arial, Helvetica, sans-serif',
+    lab_name_color: '#1e3a8a',
+    address: '',
+    phone: '',
+    email: '',
+    logo_url: '',
+    iso_logo_url: '',
+    timings_mon_sat: '7:30 AM – 8:30 PM',
+    timings_sunday: '8:00 AM – 1:00 PM',
+    tech_name: '',
+    tech_signature_url: '',
+    pathologist_name: '',
+    pathologist_signature_url: '',
+    microbiologist_name: '',
+    microbiologist_signature_url: '',
+    biochemist_name: '',
+    biochemist_signature_url: '',
+  };
+}
+
+function evaluateSmartFlag(
+  rawValue: string,
+  param: TestParameter,
+  gender?: string,
+  age?: number
+): string {
+  const val = String(rawValue || '').trim();
+  if (!val) return 'N';
+
+  const lower = val.toLowerCase();
+  if (
+    /^(positive|pos|\+ve|reactive|detected|present|weakly positive|weak pos|equivocal|trace|[1-4]\+)$/i.test(
+      lower
+    )
+  ) {
+    return 'POS';
+  }
+  if (/^(negative|neg|-ve|non-?reactive|not detected|absent|nil|normal)$/i.test(lower)) {
+    return 'N';
+  }
+
+  const titreMatch = lower.match(/^1\s*[:/]\s*(\d+)$/);
+  if (titreMatch) {
+    const denom = Number(titreMatch[1]);
+    const refText = String(param.referenceText || '').toLowerCase();
+    const refCutoffMatch = refText.match(/1\s*[:/]\s*(\d+)/);
+    const cutoff = refCutoffMatch ? Number(refCutoffMatch[1]) : 80;
+    return denom >= cutoff ? 'POS' : 'N';
+  }
+
+  return evaluateParameterFlag(val, param, gender, age);
+}
+
 type LabViewTab =
+  | 'dashboard'
   | 'enrollment'
   | 'billing'
   | 'today'
   | 'history'
   | 'referral_income'
+  | 'subscription'
   | 'settings';
 
 type LiveSyncStatus = 'connecting' | 'live' | 'reconnecting';
@@ -113,6 +180,18 @@ const GREEN_BLACK_RADIANT_ACTIVE_STYLE: React.CSSProperties = {
   border: '1.5px solid #6ee7b7',
 };
 
+const BLUE_BLACK_RADIANT_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #040712 0%, #0b1938 48%, #1d4ed8 100%)',
+  boxShadow: '0 0 12px rgba(29, 78, 216, 0.45)',
+  border: '1px solid rgba(96, 165, 250, 0.5)',
+};
+
+const BLUE_BLACK_RADIANT_ACTIVE_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #081229 0%, #1e40af 48%, #38bdf8 100%)',
+  boxShadow: '0 0 18px rgba(56, 189, 248, 0.72), 0 0 6px rgba(147, 197, 253, 0.55)',
+  border: '1.5px solid #7dd3fc',
+};
+
 const TOP_UTILITY_BLUE_STYLE: React.CSSProperties = {
   background: 'linear-gradient(135deg, #090d16 0%, #172554 55%, #1d4ed8 100%)',
   boxShadow: '0 0 12px rgba(29, 78, 216, 0.45)',
@@ -171,39 +250,27 @@ function detectAutoTitle(
   nameVal: string
 ): string {
   const cleanName = nameVal.trim();
-  if (/^dr\.?\s/i.test(cleanName)) {
-    return 'Dr.';
-  }
+  if (/^dr\.?\s/i.test(cleanName)) return 'Dr.';
 
   const numAge = Number(ageVal);
   const hasValidAge = ageVal.trim() !== '' && !Number.isNaN(numAge) && numAge >= 0;
 
   if (hasValidAge) {
-    if (unitVal === 'Days' || unitVal === 'Months') {
-      return 'Baby';
-    }
-    if (unitVal === 'Years' && numAge < 3) {
-      return 'Baby';
-    }
+    if (unitVal === 'Days' || unitVal === 'Months') return 'Baby';
+    if (unitVal === 'Years' && numAge < 3) return 'Baby';
   }
 
   if (genderVal === 'Male') {
-    if (hasValidAge && unitVal === 'Years' && numAge < 18) {
-      return 'Master';
-    }
+    if (hasValidAge && unitVal === 'Years' && numAge < 18) return 'Master';
     return 'Mr.';
   }
 
   if (genderVal === 'Female') {
-    if (hasValidAge && unitVal === 'Years' && numAge < 18) {
-      return 'Ms.';
-    }
+    if (hasValidAge && unitVal === 'Years' && numAge < 18) return 'Ms.';
     return 'Mrs.';
   }
 
-  if (hasValidAge && unitVal === 'Years' && numAge < 18) {
-    return 'Ms.';
-  }
+  if (hasValidAge && unitVal === 'Years' && numAge < 18) return 'Ms.';
   return 'Mx.';
 }
 
@@ -438,17 +505,25 @@ export default function ClientLabPortal() {
 
   const [authChecking, setAuthChecking] = useState(true);
   const [liveSyncStatus, setLiveSyncStatus] = useState<LiveSyncStatus>('connecting');
-  const [activeTab, setActiveTab] = useState<LabViewTab>('enrollment');
+  const [activeTab, setActiveTab] = useState<LabViewTab>('dashboard');
+  const [dashRange, setDashRange] = useState<'today' | '7d' | '30d' | 'all'>('7d');
   const [showPackageListView, setShowPackageListView] = useState(false);
   const [referralSubView, setReferralSubView] = useState<'referrals' | 'income'>('referrals');
 
   const [dismissedExpiryWarningForDate, setDismissedExpiryWarningForDate] =
     useState<string>('');
 
-  const [expandedSummaryPatientId, setExpandedSummaryPatientId] = useState<string | null>(
-    null
-  );
+  const [expandedSummaryPatientId, setExpandedSummaryPatientId] = useState<string | null>(null);
+  const [expandedTodayPatientId, setExpandedTodayPatientId] = useState<string | null>(null);
   const [collapsedHistoryDates, setCollapsedHistoryDates] = useState<Record<string, boolean>>({});
+  const [summaryMode, setSummaryMode] = useState<'date' | 'month' | 'year'>('date');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showMachineModal, setShowMachineModal] = useState(false);
+  const [showDevicesModal, setShowDevicesModal] = useState(false);
+  const [settingsSubView, setSettingsSubView] = useState<'branding' | 'profile'>('profile');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [passwordSaving, setPasswordSaving] = useState(false);
 
   const [openReportMenuId, setOpenReportMenuId] = useState<string | null>(null);
   const [openBillMenuId, setOpenBillMenuId] = useState<string | null>(null);
@@ -465,7 +540,7 @@ export default function ClientLabPortal() {
   const [labUsername, setLabUsername] = useState<string>('');
   const [planTier, setPlanTier] = useState<'starter' | 'pro'>('starter');
   const [isPlanDeactivated, setIsPlanDeactivated] = useState<boolean>(false);
-  const [, setMachineInterfacingUnlocked] = useState<boolean>(false);
+  const [machineInterfacingUnlocked, setMachineInterfacingUnlocked] = useState<boolean>(false);
   const [labMonthlyLimit, setLabMonthlyLimit] = useState<number>(500);
   const [extraPatientCredits, setExtraPatientCredits] = useState<number>(0);
 
@@ -473,27 +548,7 @@ export default function ClientLabPortal() {
     {}
   );
 
-  const [labProfile, setLabProfile] = useState<LabBrandingConfig>({
-    lab_name: 'DRN DIAGNOSTIC LABORATORY',
-    print_lab_name: 'DRN DIAGNOSTIC LABORATORY',
-    lab_name_font: 'Arial, Helvetica, sans-serif',
-    lab_name_color: '#1e3a8a',
-    address: 'JTS Complex, MM Hills Main Road, Cowdalli - 571320',
-    phone: '',
-    email: '',
-    logo_url: '',
-    iso_logo_url: '',
-    timings_mon_sat: '7:30 AM – 8:30 PM',
-    timings_sunday: '8:00 AM – 1:00 PM',
-    tech_name: '',
-    tech_signature_url: '',
-    pathologist_name: '',
-    pathologist_signature_url: '',
-    microbiologist_name: '',
-    microbiologist_signature_url: '',
-    biochemist_name: '',
-    biochemist_signature_url: '',
-  });
+  const [labProfile, setLabProfile] = useState<LabBrandingConfig>(createEmptyBranding(''));
   const [subscriptionEndsAt, setSubscriptionEndsAt] = useState<string | null>(null);
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
 
@@ -598,9 +653,9 @@ export default function ClientLabPortal() {
 
   const [cancellingPatient, setCancellingPatient] = useState<PatientLabRecord | null>(null);
   const [cancelReasonInput, setCancelReasonInput] = useState('');
-  const [whatsappSharePatient, setWhatsappSharePatient] = useState<PatientLabRecord | null>(
-    null
-  );
+  const [whatsappSharePatient, setWhatsappSharePatient] = useState<PatientLabRecord | null>(null);
+
+  const storageScopeId = labId || labUsername || 'default';
 
   const allPackages: MasterHealthPackage[] = useMemo(
     () => [...customPackages, ...MASTER_HEALTH_PACKAGES],
@@ -684,9 +739,7 @@ export default function ClientLabPortal() {
     setSubscriptionEndsAt(nextExpiry);
     setDismissedExpiryWarningForDate('');
 
-    if (normalized.id) {
-      setLabId(String(normalized.id));
-    }
+    if (normalized.id) setLabId(String(normalized.id));
     if (normalized.username) {
       setLabUsername(String(normalized.username).trim().toLowerCase());
     }
@@ -694,7 +747,7 @@ export default function ClientLabPortal() {
       setLabProfile((prev) => ({
         ...prev,
         lab_name: normalized.lab_name,
-        print_lab_name: normalized.lab_name,
+        print_lab_name: prev.print_lab_name || normalized.lab_name,
       }));
     }
 
@@ -765,18 +818,18 @@ export default function ClientLabPortal() {
       const supabase = getSupabase();
       const cleanId = String(effectiveLabId || '').trim();
       const cleanUser = String(effectiveUsername || '').trim().toLowerCase();
+      if (!cleanId && !cleanUser) return [];
+
       let query = supabase
         .from('lab_patients')
         .select('*')
         .order('updated_at', { ascending: false });
 
       if (cleanId && cleanUser) {
-        query = query.or(
-          `lab_id.eq.${cleanId},lab_username.eq.${cleanUser}`
-        );
+        query = query.or(`lab_id.eq.${cleanId},lab_username.eq.${cleanUser}`);
       } else if (cleanId) {
         query = query.eq('lab_id', cleanId);
-      } else if (cleanUser) {
+      } else {
         query = query.eq('lab_username', cleanUser);
       }
 
@@ -806,11 +859,8 @@ export default function ClientLabPortal() {
   }
 
   useEffect(() => {
-    if (titleManuallyEdited && !/^dr\.?\s/i.test(patientName.trim())) {
-      return;
-    }
-    const autoT = detectAutoTitle(gender, age, ageUnit, patientName);
-    setTitle(autoT);
+    if (titleManuallyEdited && !/^dr\.?\s/i.test(patientName.trim())) return;
+    setTitle(detectAutoTitle(gender, age, ageUnit, patientName));
   }, [gender, age, ageUnit, patientName, titleManuallyEdited]);
 
   useEffect(() => {
@@ -859,7 +909,7 @@ export default function ClientLabPortal() {
           applyLabRecordToState(activeObj);
         }
       } catch {
-        // Ignore sync error
+        // Ignore
       }
     };
 
@@ -891,11 +941,7 @@ export default function ClientLabPortal() {
       .channel(`lab-patients-live-${targetLabId || targetUser}`)
       .on(
         'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'lab_patients',
-        },
+        { event: '*', schema: 'public', table: 'lab_patients' },
         (payload: any) => {
           const row = payload.new || payload.old;
           if (!row) return;
@@ -917,16 +963,17 @@ export default function ClientLabPortal() {
             } else if (row?.payload && typeof row.payload === 'object') {
               const incoming: PatientLabRecord = {
                 ...(row.payload as PatientLabRecord),
-                is_cancelled: Boolean(
-                  row.is_cancelled ?? row.payload.is_cancelled
-                ),
+                is_cancelled: Boolean(row.is_cancelled ?? row.payload.is_cancelled),
               };
               nextList = mergePatientLists([incoming], prevList);
             } else {
               return prevList;
             }
 
-            safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(nextList));
+            safeSetLocalStorage(
+              tenantKey('drn_lab_patients_v1', targetLabId || targetUser),
+              JSON.stringify(nextList)
+            );
             return nextList;
           });
         }
@@ -965,7 +1012,10 @@ export default function ClientLabPortal() {
       if (cloudPatients.length > 0) {
         setPatients((prev) => {
           const merged = mergePatientLists(cloudPatients, prev);
-          safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(merged));
+          safeSetLocalStorage(
+            tenantKey('drn_lab_patients_v1', targetLabId || targetUser),
+            JSON.stringify(merged)
+          );
           return merged;
         });
       }
@@ -989,7 +1039,10 @@ export default function ClientLabPortal() {
 
   function savePatientsList(nextList: PatientLabRecord[], changedPatient?: PatientLabRecord) {
     setPatients(nextList);
-    safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(nextList));
+    safeSetLocalStorage(
+      tenantKey('drn_lab_patients_v1', storageScopeId),
+      JSON.stringify(nextList)
+    );
     const recordsToSync = changedPatient ? [changedPatient] : nextList;
     void syncPatientsToCloud(recordsToSync);
   }
@@ -1000,13 +1053,19 @@ export default function ClientLabPortal() {
     if (!savedDoctorsList.some((d) => d.toLowerCase() === clean.toLowerCase())) {
       const nextDocs = [clean, ...savedDoctorsList];
       setSavedDoctorsList(nextDocs);
-      safeSetLocalStorage('drn_saved_doctors_v1', JSON.stringify(nextDocs));
+      safeSetLocalStorage(
+        tenantKey('drn_saved_doctors_v1', storageScopeId),
+        JSON.stringify(nextDocs)
+      );
     }
   }
 
   async function syncB2BPartnersState(nextPartners: B2BPartner[]) {
     setB2BPartners(nextPartners);
-    safeSetLocalStorage('drn_b2b_partners', JSON.stringify(nextPartners));
+    safeSetLocalStorage(
+      tenantKey('drn_b2b_partners', storageScopeId),
+      JSON.stringify(nextPartners)
+    );
     const supabase = getSupabase();
     for (const partner of nextPartners) {
       if (partner.id && !partner.id.startsWith('local-')) {
@@ -1014,9 +1073,10 @@ export default function ClientLabPortal() {
           await supabase
             .from('b2b_partners')
             .update({ balance_due: Number(partner.balance_due || 0) })
-            .eq('id', partner.id);
+            .eq('id', partner.id)
+            .eq('lab_id', labId || '');
         } catch {
-          // Ignore network error
+          // Ignore
         }
       }
     }
@@ -1024,19 +1084,25 @@ export default function ClientLabPortal() {
 
   async function initLabPortal() {
     setLoading(true);
-    let parsedPlatform: PlatformConfig = DEFAULT_PLATFORM_CONFIG;
+    setPatients([]);
+    setB2BPartners([]);
+    setMonthlyBilledCountsMap({});
+    setSavedDoctorsList([]);
+    setLabProfile(createEmptyBranding(''));
+
     const supabase = getSupabase();
     try {
       let localBranding: Partial<LabBrandingConfig> = {};
       let localPatientsCached: PatientLabRecord[] = [];
       let resolvedUserId: string | null = null;
       let resolvedUsername = '';
+      let initialLabName = '';
 
       if (typeof window !== 'undefined') {
         const cachedPlatform = localStorage.getItem('drn_platform_settings_cache');
         if (cachedPlatform) {
           const parsed = JSON.parse(cachedPlatform);
-          parsedPlatform = {
+          setPlatformConfig({
             ...DEFAULT_PLATFORM_CONFIG,
             ...parsed,
             plan_monthly_price:
@@ -1054,7 +1120,7 @@ export default function ClientLabPortal() {
             credit_pack_entries:
               Number(parsed.credit_pack_entries) || DEFAULT_PLATFORM_CONFIG.credit_pack_entries,
             credit_pack_price:
-              Number(parsed.credit_pack_price) ?? DEFAULT_PLATFORM_CONFIG.credit_pack_price,
+              Number(parsed.credit_pack_price) || DEFAULT_PLATFORM_CONFIG.credit_pack_price,
             pro_monthly_price:
               Number(parsed.pro_monthly_price) || DEFAULT_PLATFORM_CONFIG.pro_monthly_price,
             pro_quarterly_price:
@@ -1063,8 +1129,7 @@ export default function ClientLabPortal() {
               Number(parsed.pro_halfyearly_price) || DEFAULT_PLATFORM_CONFIG.pro_halfyearly_price,
             pro_yearly_price:
               Number(parsed.pro_yearly_price) || DEFAULT_PLATFORM_CONFIG.pro_yearly_price,
-          };
-          setPlatformConfig(parsedPlatform);
+          });
         }
 
         const rawActiveLab = localStorage.getItem('drn_active_lab');
@@ -1089,46 +1154,55 @@ export default function ClientLabPortal() {
           if (activeLabObj.username) {
             resolvedUsername = String(activeLabObj.username).trim().toLowerCase();
           }
+          if (activeLabObj.lab_name) initialLabName = String(activeLabObj.lab_name);
         }
 
-        const cachedBilledCounts = localStorage.getItem('drn_monthly_billed_counts_v1');
-        if (cachedBilledCounts) {
-          setMonthlyBilledCountsMap(JSON.parse(cachedBilledCounts));
-        }
+        const scopeId = resolvedUserId || resolvedUsername || 'default';
 
-        const cachedDocs = localStorage.getItem('drn_saved_doctors_v1');
-        if (cachedDocs) {
-          setSavedDoctorsList(JSON.parse(cachedDocs));
-        }
+        const cachedBilledCounts = localStorage.getItem(
+          tenantKey('drn_monthly_billed_counts_v1', scopeId)
+        );
+        if (cachedBilledCounts) setMonthlyBilledCountsMap(JSON.parse(cachedBilledCounts));
 
-        const cachedPatients = localStorage.getItem('drn_lab_patients_v1');
+        const cachedDocs = localStorage.getItem(tenantKey('drn_saved_doctors_v1', scopeId));
+        if (cachedDocs) setSavedDoctorsList(JSON.parse(cachedDocs));
+
+        const cachedPatients = localStorage.getItem(tenantKey('drn_lab_patients_v1', scopeId));
         if (cachedPatients) {
           localPatientsCached = JSON.parse(cachedPatients);
           setPatients(localPatientsCached);
         }
 
-        const cachedB2B = localStorage.getItem('drn_b2b_partners');
+        const cachedB2B = localStorage.getItem(tenantKey('drn_b2b_partners', scopeId));
         if (cachedB2B) setB2BPartners(JSON.parse(cachedB2B));
 
-        const cachedCustomTests = localStorage.getItem('drn_custom_tests');
+        const cachedCustomTests = localStorage.getItem(tenantKey('drn_custom_tests', scopeId));
         if (cachedCustomTests) setCustomTests(JSON.parse(cachedCustomTests));
 
-        const cachedCustomPkgs = localStorage.getItem('drn_custom_blood_packages');
+        const cachedCustomPkgs = localStorage.getItem(
+          tenantKey('drn_custom_blood_packages', scopeId)
+        );
         if (cachedCustomPkgs) setCustomPackages(JSON.parse(cachedCustomPkgs));
 
-        const cachedOverrides = localStorage.getItem('drn_price_overrides');
+        const cachedOverrides = localStorage.getItem(tenantKey('drn_price_overrides', scopeId));
         if (cachedOverrides) setPriceOverrides(JSON.parse(cachedOverrides));
 
-        const cachedTestOverrides = localStorage.getItem('drn_test_overrides_v1');
+        const cachedTestOverrides = localStorage.getItem(
+          tenantKey('drn_test_overrides_v1', scopeId)
+        );
         if (cachedTestOverrides) setTestOverrides(JSON.parse(cachedTestOverrides));
 
-        const cachedDeletedTestIds = localStorage.getItem('drn_deleted_test_ids_v1');
+        const cachedDeletedTestIds = localStorage.getItem(
+          tenantKey('drn_deleted_test_ids_v1', scopeId)
+        );
         if (cachedDeletedTestIds) setDeletedTestIds(JSON.parse(cachedDeletedTestIds));
 
-        const cachedBranding = localStorage.getItem('drn_lab_branding_v1');
+        const cachedBranding = localStorage.getItem(tenantKey('drn_lab_branding_v1', scopeId));
         if (cachedBranding) {
           localBranding = JSON.parse(cachedBranding);
-          setLabProfile((prev) => ({ ...prev, ...localBranding }));
+          setLabProfile({ ...createEmptyBranding(initialLabName), ...localBranding });
+        } else {
+          setLabProfile(createEmptyBranding(initialLabName));
         }
       }
 
@@ -1149,13 +1223,12 @@ export default function ClientLabPortal() {
           plan_yearly_price: Number(platformRow.plan_yearly_price) || 4499,
           starter_monthly_limit: Number(platformRow.starter_monthly_limit) || 500,
           credit_pack_entries: Number(platformRow.credit_pack_entries) || 100,
-          credit_pack_price: Number(platformRow.credit_pack_price) ?? 100,
+          credit_pack_price: Number(platformRow.credit_pack_price) || 100,
           pro_monthly_price: Number(platformRow.pro_monthly_price) || 799,
           pro_quarterly_price: Number(platformRow.pro_quarterly_price) || 2199,
           pro_halfyearly_price: Number(platformRow.pro_halfyearly_price) || 4199,
           pro_yearly_price: Number(platformRow.pro_yearly_price) || 7499,
         };
-        parsedPlatform = normalized;
         setPlatformConfig(normalized);
         safeSetLocalStorage('drn_platform_settings_cache', JSON.stringify(normalized));
       }
@@ -1214,81 +1287,79 @@ export default function ClientLabPortal() {
             new CustomEvent('drn-lab-plan-updated', { detail: combined })
           );
 
-          setLabProfile((prev) => ({
-            ...prev,
-            lab_name: localBranding.lab_name || combined.lab_name || prev.lab_name,
+          const baseName = combined.lab_name || initialLabName || '';
+          setLabProfile({
+            lab_name: localBranding.lab_name || baseName,
             print_lab_name:
-              localBranding.print_lab_name ||
-              combined.print_lab_name ||
-              combined.lab_name ||
-              prev.print_lab_name,
+              localBranding.print_lab_name || combined.print_lab_name || baseName,
             lab_name_font:
-              localBranding.lab_name_font || combined.lab_name_font || prev.lab_name_font,
+              localBranding.lab_name_font ||
+              combined.lab_name_font ||
+              'Arial, Helvetica, sans-serif',
             lab_name_color:
-              localBranding.lab_name_color || combined.lab_name_color || prev.lab_name_color,
-            address: localBranding.address || combined.address || prev.address,
-            phone: localBranding.phone || combined.phone || prev.phone,
-            email: localBranding.email || combined.email || prev.email,
-            logo_url: localBranding.logo_url || combined.logo_url || prev.logo_url,
-            iso_logo_url: localBranding.iso_logo_url || combined.iso_logo_url || prev.iso_logo_url,
+              localBranding.lab_name_color || combined.lab_name_color || '#1e3a8a',
+            address: localBranding.address || combined.address || '',
+            phone: localBranding.phone || combined.phone || '',
+            email: localBranding.email || combined.email || '',
+            logo_url: localBranding.logo_url || combined.logo_url || '',
+            iso_logo_url: localBranding.iso_logo_url || combined.iso_logo_url || '',
             timings_mon_sat:
-              localBranding.timings_mon_sat || combined.timings_mon_sat || prev.timings_mon_sat,
+              localBranding.timings_mon_sat ||
+              combined.timings_mon_sat ||
+              '7:30 AM – 8:30 PM',
             timings_sunday:
-              localBranding.timings_sunday || combined.timings_sunday || prev.timings_sunday,
-            tech_name: localBranding.tech_name || combined.tech_name || prev.tech_name,
+              localBranding.timings_sunday || combined.timings_sunday || '8:00 AM – 1:00 PM',
+            tech_name: localBranding.tech_name || combined.tech_name || '',
             tech_signature_url:
-              localBranding.tech_signature_url ||
-              combined.tech_signature_url ||
-              prev.tech_signature_url,
+              localBranding.tech_signature_url || combined.tech_signature_url || '',
             pathologist_name:
-              localBranding.pathologist_name ||
-              combined.pathologist_name ||
-              prev.pathologist_name,
+              localBranding.pathologist_name || combined.pathologist_name || '',
             pathologist_signature_url:
               localBranding.pathologist_signature_url ||
               combined.pathologist_signature_url ||
-              prev.pathologist_signature_url,
+              '',
             microbiologist_name:
-              localBranding.microbiologist_name ||
-              combined.microbiologist_name ||
-              prev.microbiologist_name,
+              localBranding.microbiologist_name || combined.microbiologist_name || '',
             microbiologist_signature_url:
               localBranding.microbiologist_signature_url ||
               combined.microbiologist_signature_url ||
-              prev.microbiologist_signature_url,
+              '',
             biochemist_name:
-              localBranding.biochemist_name || combined.biochemist_name || prev.biochemist_name,
+              localBranding.biochemist_name || combined.biochemist_name || '',
             biochemist_signature_url:
               localBranding.biochemist_signature_url ||
               combined.biochemist_signature_url ||
-              prev.biochemist_signature_url,
-          }));
+              '',
+          });
         }
 
         if (effectiveLookupId && !String(effectiveLookupId).startsWith('LAB-')) {
           const { data: b2bRows } = await supabase
             .from('b2b_partners')
             .select('*')
+            .eq('lab_id', effectiveLookupId)
             .order('created_at', { ascending: false });
-          if (b2bRows && b2bRows.length > 0) {
-            setB2BPartners(b2bRows);
-            safeSetLocalStorage('drn_b2b_partners', JSON.stringify(b2bRows));
-          }
+          const safeRows = Array.isArray(b2bRows) ? b2bRows : [];
+          setB2BPartners(safeRows);
+          safeSetLocalStorage(
+            tenantKey('drn_b2b_partners', effectiveLookupId),
+            JSON.stringify(safeRows)
+          );
+        } else {
+          setB2BPartners([]);
         }
       }
 
-      const cloudPatients = await fetchPatientsFromCloud(
-        effectiveLookupId,
-        userUsername
-      );
+      const cloudPatients = await fetchPatientsFromCloud(effectiveLookupId, userUsername);
       const mergedPatients = mergePatientLists(cloudPatients, localPatientsCached);
       setPatients(mergedPatients);
-      safeSetLocalStorage('drn_lab_patients_v1', JSON.stringify(mergedPatients));
+      safeSetLocalStorage(
+        tenantKey('drn_lab_patients_v1', effectiveLookupId || userUsername || 'default'),
+        JSON.stringify(mergedPatients)
+      );
 
       const cloudIds = new Set(cloudPatients.map((c) => String(c.id)));
-      const localOnly = localPatientsCached.filter(
-        (lp) => !cloudIds.has(String(lp.id))
-      );
+      const localOnly = localPatientsCached.filter((lp) => !cloudIds.has(String(lp.id)));
       if (localOnly.length > 0) {
         void syncPatientsToCloud(localOnly, effectiveLookupId, userUsername);
       }
@@ -1335,14 +1406,76 @@ export default function ClientLabPortal() {
     return Math.max(billedForMonth, storedHighWater);
   }, [patients, activeMonthKey, monthlyBilledCountsMap]);
 
+  const simplePlanLimit =
+    platformConfig.starter_monthly_limit > 0 && platformConfig.starter_monthly_limit < 999999
+      ? platformConfig.starter_monthly_limit
+      : 500;
   const baseMonthlyAllowance =
-    labMonthlyLimit > 0 ? labMonthlyLimit : platformConfig.starter_monthly_limit;
+    labMonthlyLimit > 0 && labMonthlyLimit < 999999 ? labMonthlyLimit : simplePlanLimit;
   const remainingBaseThisMonth = Math.max(0, baseMonthlyAllowance - monthlyPatientsCount);
   const remainingExtraCredits = Math.max(0, extraPatientCredits);
   const totalRemainingCredits = remainingBaseThisMonth + remainingExtraCredits;
   const totalMonthlyAllowance = baseMonthlyAllowance + remainingExtraCredits;
 
   const isMonthlyQuotaReached = planTier === 'starter' && totalRemainingCredits <= 0;
+
+  const dashboardStats = useMemo(() => {
+    const active = patients.filter((p) => !p.is_cancelled);
+    const todayDate = todayStr ? new Date(`${todayStr}T00:00:00`) : null;
+    const filtered = active.filter((p) => {
+      if (dashRange === 'all') return true;
+      if (!p.visit_date) return false;
+      if (dashRange === 'today') return p.visit_date === todayStr;
+      if (!todayDate) return false;
+      const d = new Date(`${p.visit_date}T00:00:00`).getTime();
+      const diffDays = (todayDate.getTime() - d) / (1000 * 60 * 60 * 24);
+      if (dashRange === '7d') return diffDays >= 0 && diffDays <= 6;
+      return diffDays >= 0 && diffDays <= 29;
+    });
+
+    const totalPatients = filtered.length;
+    const revenueCollected = filtered.reduce((s, p) => s + Number(p.paid_amount || 0), 0);
+    const pendingDue = filtered.reduce((s, p) => s + Number(p.balance_due || 0), 0);
+    const reportsReady = filtered.filter(
+      (p) => p.results_entered || p.sample_status === 'Report Ready'
+    ).length;
+
+    const last7Days: Array<{ label: string; iso: string; count: number }> = [];
+    if (todayDate) {
+      for (let i = 6; i >= 0; i--) {
+        const dt = new Date(todayDate.getTime() - i * 86400000);
+        const iso = dt.toISOString().split('T')[0];
+        const dayLabel = dt.toLocaleDateString('en-US', { weekday: 'short' });
+        const count = active.filter((p) => p.visit_date === iso).length;
+        last7Days.push({ label: dayLabel, iso, count });
+      }
+    }
+    const maxCount = Math.max(1, ...last7Days.map((d) => d.count));
+
+    const deptMap: Record<string, { dept: string; tests: number; revenue: number }> = {};
+    filtered.forEach((p) => {
+      (p.tests || []).forEach((t) => {
+        const key = t.department || 'General';
+        if (!deptMap[key]) deptMap[key] = { dept: key, tests: 0, revenue: 0 };
+        deptMap[key].tests += 1;
+        deptMap[key].revenue += Number(t.price || 0);
+      });
+    });
+    const departments = Object.values(deptMap).sort((a, b) => b.tests - a.tests);
+
+    const totalB2BReceivable = b2bPartners.reduce((s, b) => s + Number(b.balance_due || 0), 0);
+
+    return {
+      totalPatients,
+      revenueCollected,
+      pendingDue,
+      reportsReady,
+      last7Days,
+      maxCount,
+      departments,
+      totalB2BReceivable,
+    };
+  }, [patients, dashRange, todayStr, b2bPartners]);
 
   function openUpgradeModal(targetTier: 'starter' | 'pro' | 'credits' = 'credits') {
     setRechargeTier(targetTier);
@@ -1448,7 +1581,12 @@ export default function ClientLabPortal() {
     const activePatientType: 'Walk-In' | 'B2B' =
       patientType === 'B2B' && planTier === 'pro' ? 'B2B' : 'Walk-In';
 
-    const regCode = `DRN-${String(patients.length + 1).padStart(4, '0')}-${Math.floor(
+    const prefix =
+      (labProfile.lab_name || 'LAB')
+        .replace(/[^a-zA-Z]/g, '')
+        .slice(0, 3)
+        .toUpperCase() || 'LAB';
+    const regCode = `${prefix}-${String(patients.length + 1).padStart(4, '0')}-${Math.floor(
       100 + Math.random() * 900
     )}`;
     const partnerObj = b2bPartners.find((b) => b.id === selectedB2BId);
@@ -1750,7 +1888,10 @@ export default function ClientLabPortal() {
         [billMonth]: nextCountForMonth,
       };
       setMonthlyBilledCountsMap(nextCountsMap);
-      safeSetLocalStorage('drn_monthly_billed_counts_v1', JSON.stringify(nextCountsMap));
+      safeSetLocalStorage(
+        tenantKey('drn_monthly_billed_counts_v1', storageScopeId),
+        JSON.stringify(nextCountsMap)
+      );
 
       const shouldDeductPurchasedCredit =
         planTier === 'starter' && prevUsedForMonth >= baseMonthlyAllowance;
@@ -1900,7 +2041,10 @@ export default function ClientLabPortal() {
 
     const nextCustom = [created, ...customTests];
     setCustomTests(nextCustom);
-    safeSetLocalStorage('drn_custom_tests', JSON.stringify(nextCustom));
+    safeSetLocalStorage(
+      tenantKey('drn_custom_tests', storageScopeId),
+      JSON.stringify(nextCustom)
+    );
     setNewPanelName('');
     setNewPanelCode('');
     setShowAddPanelModal(false);
@@ -1933,7 +2077,10 @@ export default function ClientLabPortal() {
 
     const nextPkgs = [createdPkg, ...customPackages];
     setCustomPackages(nextPkgs);
-    safeSetLocalStorage('drn_custom_blood_packages', JSON.stringify(nextPkgs));
+    safeSetLocalStorage(
+      tenantKey('drn_custom_blood_packages', storageScopeId),
+      JSON.stringify(nextPkgs)
+    );
     setNewPkgName('');
     setNewPkgDesc('');
     setShowAddPanelModal(false);
@@ -1966,24 +2113,36 @@ export default function ClientLabPortal() {
 
     const nextCustom = customTests.filter((t) => t.id !== editPriceTestId);
     setCustomTests(nextCustom);
-    safeSetLocalStorage('drn_custom_tests', JSON.stringify(nextCustom));
+    safeSetLocalStorage(
+      tenantKey('drn_custom_tests', storageScopeId),
+      JSON.stringify(nextCustom)
+    );
 
     const isBuiltIn = ALL_DIAGNOSTIC_TESTS.some((t) => t.id === editPriceTestId);
     if (isBuiltIn && !deletedTestIds.includes(editPriceTestId)) {
       const nextDeleted = [...deletedTestIds, editPriceTestId];
       setDeletedTestIds(nextDeleted);
-      safeSetLocalStorage('drn_deleted_test_ids_v1', JSON.stringify(nextDeleted));
+      safeSetLocalStorage(
+        tenantKey('drn_deleted_test_ids_v1', storageScopeId),
+        JSON.stringify(nextDeleted)
+      );
     }
 
     const nextOverrides = { ...priceOverrides };
     delete nextOverrides[editPriceTestId];
     setPriceOverrides(nextOverrides);
-    safeSetLocalStorage('drn_price_overrides', JSON.stringify(nextOverrides));
+    safeSetLocalStorage(
+      tenantKey('drn_price_overrides', storageScopeId),
+      JSON.stringify(nextOverrides)
+    );
 
     const nextTestOverrides = { ...testOverrides };
     delete nextTestOverrides[editPriceTestId];
     setTestOverrides(nextTestOverrides);
-    safeSetLocalStorage('drn_test_overrides_v1', JSON.stringify(nextTestOverrides));
+    safeSetLocalStorage(
+      tenantKey('drn_test_overrides_v1', storageScopeId),
+      JSON.stringify(nextTestOverrides)
+    );
 
     setSelectedTests((prev) => prev.filter((t) => t.id !== editPriceTestId));
     setEditPriceTestId('');
@@ -2003,7 +2162,10 @@ export default function ClientLabPortal() {
     const cleanName = editPanelNameInput.trim();
     const nextOverrides = { ...priceOverrides, [editPriceTestId]: val };
     setPriceOverrides(nextOverrides);
-    safeSetLocalStorage('drn_price_overrides', JSON.stringify(nextOverrides));
+    safeSetLocalStorage(
+      tenantKey('drn_price_overrides', storageScopeId),
+      JSON.stringify(nextOverrides)
+    );
 
     const nextTestOverrides = {
       ...testOverrides,
@@ -2014,7 +2176,10 @@ export default function ClientLabPortal() {
       },
     };
     setTestOverrides(nextTestOverrides);
-    safeSetLocalStorage('drn_test_overrides_v1', JSON.stringify(nextTestOverrides));
+    safeSetLocalStorage(
+      tenantKey('drn_test_overrides_v1', storageScopeId),
+      JSON.stringify(nextTestOverrides)
+    );
 
     setConfirmDeleteParamIdx(null);
     setConfirmDeletePanel(false);
@@ -2071,9 +2236,7 @@ export default function ClientLabPortal() {
 
     tokens.forEach((tok) => {
       const [rawKey, rawVal] = tok.split(/[:=]+/).map((s) => s.trim());
-      if (rawKey && rawVal) {
-        parsedMap[rawKey] = rawVal;
-      }
+      if (rawKey && rawVal) parsedMap[rawKey] = rawVal;
     });
 
     applyAnalyzerReadingsMap(parsedMap);
@@ -2139,7 +2302,7 @@ export default function ClientLabPortal() {
         },
       ]);
     } catch {
-      // Ignore if offline
+      // Ignore
     }
 
     setCancellingPatient(null);
@@ -2200,7 +2363,10 @@ export default function ClientLabPortal() {
       };
       setLabProfile(nextProfile);
 
-      safeSetLocalStorage('drn_lab_branding_v1', JSON.stringify(nextProfile));
+      safeSetLocalStorage(
+        tenantKey('drn_lab_branding_v1', storageScopeId),
+        JSON.stringify(nextProfile)
+      );
 
       if (labId && !String(labId).startsWith('LAB-')) {
         const supabase = getSupabase();
@@ -2238,9 +2404,7 @@ export default function ClientLabPortal() {
     tier: 'starter' | 'pro' | 'credits',
     days: 30 | 90 | 180 | 365
   ): number {
-    if (tier === 'credits') {
-      return platformConfig.credit_pack_price;
-    }
+    if (tier === 'credits') return platformConfig.credit_pack_price;
     if (tier === 'pro') {
       if (days === 30) return platformConfig.pro_monthly_price;
       if (days === 90) return platformConfig.pro_quarterly_price;
@@ -2308,14 +2472,52 @@ export default function ClientLabPortal() {
     }
   }
 
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (newPasswordInput.length < 6) {
+      setStatusBanner({ type: 'err', text: 'New password must be at least 6 characters.' });
+      return;
+    }
+    if (newPasswordInput !== confirmPasswordInput) {
+      setStatusBanner({ type: 'err', text: 'New password and confirm password do not match.' });
+      return;
+    }
+    setPasswordSaving(true);
+    try {
+      const supabase = getSupabase();
+      const { error } = await supabase.auth.updateUser({ password: newPasswordInput });
+      if (error) throw error;
+      setNewPasswordInput('');
+      setConfirmPasswordInput('');
+      setStatusBanner({ type: 'ok', text: 'Password updated successfully.' });
+    } catch (err: any) {
+      setStatusBanner({
+        type: 'err',
+        text: err?.message || 'Could not update password. Ensure you are logged in with Supabase Auth.',
+      });
+    } finally {
+      setPasswordSaving(false);
+    }
+  }
+
   async function handleLogout() {
     const supabase = getSupabase();
     await supabase.auth.signOut();
     if (typeof window !== 'undefined') {
       localStorage.removeItem('drn_active_lab');
+      localStorage.removeItem('drn_lab_plan_tier');
+      localStorage.removeItem('drn_machine_interface_active');
+      localStorage.removeItem('drn_lab_monthly_limit');
+      localStorage.removeItem('drn_lab_extra_credits');
       sessionStorage.removeItem('drn_lab_session_active');
+      sessionStorage.removeItem('drn_active_b2b_partner');
       document.cookie = 'drn_role=; path=/; max-age=0';
     }
+    setPatients([]);
+    setB2BPartners([]);
+    setMonthlyBilledCountsMap({});
+    setSavedDoctorsList([]);
+    setLabProfile(createEmptyBranding(''));
     router.push('/');
   }
 
@@ -2376,13 +2578,19 @@ export default function ClientLabPortal() {
   const groupedHistoryByDate = useMemo(() => {
     const map = new Map<string, PatientLabRecord[]>();
     for (const p of archivedPatients) {
-      const d = p.visit_date || 'Unknown Date';
-      const list = map.get(d) || [];
+      const rawDate = p.visit_date || 'Unknown Date';
+      const key =
+        summaryMode === 'year'
+          ? rawDate.slice(0, 4) || 'Unknown Year'
+          : summaryMode === 'month'
+          ? rawDate.slice(0, 7) || 'Unknown Month'
+          : rawDate;
+      const list = map.get(key) || [];
       list.push(p);
-      map.set(d, list);
+      map.set(key, list);
     }
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
-  }, [archivedPatients]);
+  }, [archivedPatients, summaryMode]);
 
   const referralRows = useMemo(() => {
     const map: Record<
@@ -2474,40 +2682,93 @@ export default function ClientLabPortal() {
     isSelected: boolean;
   }> = [
     {
+      id: 'dashboard',
+      label: 'Dashboard Overview',
+      action: () => {
+        setActiveTab('dashboard');
+        setDrawerOpen(false);
+      },
+      isSelected: activeTab === 'dashboard',
+    },
+    {
       id: 'enrollment',
       label: 'Patient Enrollment',
-      action: () => setActiveTab('enrollment'),
+      action: () => {
+        setActiveTab('enrollment');
+        setDrawerOpen(false);
+      },
       isSelected: activeTab === 'enrollment',
     },
     {
       id: 'today',
       label: `Today's Summary (${todaysPatients.length})`,
-      action: () => setActiveTab('today'),
+      action: () => {
+        setActiveTab('today');
+        setDrawerOpen(false);
+      },
       isSelected: activeTab === 'today',
     },
     {
       id: 'history',
       label: 'Patient Summary Details',
-      action: () => setActiveTab('history'),
+      action: () => {
+        setActiveTab('history');
+        setDrawerOpen(false);
+      },
       isSelected: activeTab === 'history',
     },
     {
       id: 'referral_income',
       label: 'Referral & Income',
-      action: () => setActiveTab('referral_income'),
+      action: () => {
+        setActiveTab('referral_income');
+        setDrawerOpen(false);
+      },
       isSelected: activeTab === 'referral_income',
-    },
-    {
-      id: 'settings',
-      label: 'Branding & Signatures',
-      action: () => setActiveTab('settings'),
-      isSelected: activeTab === 'settings',
     },
     {
       id: 'add_panel',
       label: 'Add Panel / Edit Price',
-      action: () => setShowAddPanelModal(true),
+      action: () => {
+        setShowAddPanelModal(true);
+        setDrawerOpen(false);
+      },
       isSelected: showAddPanelModal,
+    },
+    {
+      id: 'branding',
+      label: 'Branding & Signatures',
+      action: () => {
+        setSettingsSubView('branding');
+        setActiveTab('settings');
+        setDrawerOpen(false);
+      },
+      isSelected: activeTab === 'settings' && settingsSubView === 'branding',
+    },
+    {
+      id: 'b2b',
+      label:
+        planTier === 'pro' && !isSubscriptionExpired
+          ? 'B2B Registration & Ledger'
+          : '🔒 B2B (Pro Only)',
+      action: () => {
+        setDrawerOpen(false);
+        if (planTier === 'pro' && !isSubscriptionExpired) {
+          router.push('/b2b');
+        } else {
+          openUpgradeModal('pro');
+        }
+      },
+      isSelected: false,
+    },
+    {
+      id: 'subscription',
+      label: 'Subscription',
+      action: () => {
+        setActiveTab('subscription');
+        setDrawerOpen(false);
+      },
+      isSelected: activeTab === 'subscription',
     },
   ];
 
@@ -2522,13 +2783,8 @@ export default function ClientLabPortal() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-3 md:p-6">
-      <div className="max-w-7xl mx-auto space-y-5">
-        <LabSaasControls
-          onAnalyzerReadings={applyAnalyzerReadingsMap}
-          planTier={planTier}
-        />
-
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-3 md:p-5">
+      <div className="max-w-7xl mx-auto space-y-4">
         {showDismissibleExpiryReminder && (
           <div className="bg-amber-500 text-slate-950 rounded-2xl px-4 py-3 shadow-2xl border-2 border-amber-200 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs sm:text-sm font-black">
@@ -2556,87 +2812,170 @@ export default function ClientLabPortal() {
           </div>
         )}
 
-        <header className="bg-slate-900/95 border border-blue-900/60 rounded-2xl p-4 md:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 shadow-2xl">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="text-xl md:text-2xl font-extrabold text-white tracking-tight">
-                {labProfile.print_lab_name || labProfile.lab_name}
-              </h1>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-950 border border-blue-600 text-blue-200">
-                DRN DIGITAL LAB LIMS
-              </span>
+        <header className="bg-slate-900/95 border border-blue-900/60 rounded-2xl px-4 py-3 space-y-2.5 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-lg md:text-xl font-extrabold text-white tracking-tight truncate">
+                  {labProfile.print_lab_name || labProfile.lab_name || 'Your Laboratory'}
+                </h1>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-cyan-950/90 border border-cyan-400/70 text-cyan-300 whitespace-nowrap">
+                  DRN LAB LIMS
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                {labProfile.address || 'Configure your lab address in Branding & Signatures'}
+              </p>
+            </div>
+
+            <div className="flex items-center flex-nowrap gap-2 shrink-0 ml-auto">
               <span
-                className={`px-2.5 py-0.5 rounded-full text-xs font-bold border ${
+                className={`px-2.5 py-1 rounded-full text-[11px] font-bold border whitespace-nowrap ${
                   liveSyncStatus === 'live'
                     ? 'bg-emerald-950 border-emerald-500/70 text-emerald-300'
-                    : liveSyncStatus === 'reconnecting'
-                    ? 'bg-amber-950 border-amber-500/70 text-amber-200'
-                    : 'bg-slate-900 border-slate-700 text-slate-300'
-                }`}
-              >
-                {liveSyncStatus === 'live'
-                  ? '● Live Sync'
-                  : liveSyncStatus === 'reconnecting'
-                  ? '↻ Reconnecting Sync'
-                  : '◌ Connecting Sync'}
-              </span>
-              <span
-                className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border ${
-                  planTier === 'pro'
-                    ? 'bg-emerald-950 border-emerald-400 text-emerald-200'
                     : 'bg-amber-950 border-amber-500/70 text-amber-200'
                 }`}
               >
-                {planTier === 'pro'
-                  ? 'PRO LAB (UNLIMITED + B2B)'
-                  : `SIMPLE LAB (${monthlyPatientsCount}/${baseMonthlyAllowance} THIS MONTH • ${remainingBaseThisMonth} + ${remainingExtraCredits} = ${totalRemainingCredits} REMAINING)`}
+                {liveSyncStatus === 'live' ? '● Live Sync' : '◌ Syncing'}
               </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-1">
-              {labProfile.address || 'Diagnostic & Pathology Management System'}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {planTier === 'pro' && !isSubscriptionExpired ? (
-              <Link
-                href="/b2b"
-                style={TOP_UTILITY_BLUE_STYLE}
-                className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02] whitespace-nowrap"
-              >
-                + B2B Registration &amp; Ledger
-              </Link>
-            ) : (
               <button
                 type="button"
-                onClick={() => openUpgradeModal('pro')}
-                style={ORANGE_PACKAGE_PILL_STYLE}
-                className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white transition-transform hover:scale-[1.02] whitespace-nowrap"
+                onClick={() => setShowBillCalcModal(true)}
+                style={SKY_RED_GRADIENT_BTN_STYLE}
+                className="px-4 py-2 rounded-xl font-extrabold text-xs text-white whitespace-nowrap transition-transform hover:scale-[1.03]"
               >
-                🔒 B2B (Upgrade to Pro)
+                Bill Calculate
               </button>
-            )}
+            </div>
+          </div>
 
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
             <button
               type="button"
-              onClick={() => openUpgradeModal(planTier === 'pro' ? 'pro' : 'starter')}
-              style={isSubscriptionExpired ? RED_BLACK_RADIANT_BTN_STYLE : TOP_UTILITY_BLUE_STYLE}
-              className="px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-transform hover:scale-[1.02] whitespace-nowrap"
+              onClick={() => setDrawerOpen((prev) => !prev)}
+              style={drawerOpen ? BLUE_BLACK_RADIANT_ACTIVE_STYLE : BLUE_BLACK_RADIANT_STYLE}
+              className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+              aria-label="Toggle Navigation Menu"
             >
-              {isSubscriptionExpired
-                ? '0d Left — Compulsory Subscribe'
-                : `Subscription (${remainingDays}d left)`}
+              ☰ Menu
             </button>
 
             <button
               type="button"
-              onClick={handleLogout}
-              className="btn-radiant-danger px-3.5 py-2 rounded-xl text-xs font-bold text-white whitespace-nowrap"
+              onClick={() => setActiveTab('subscription')}
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
             >
-              Logout
+              {planTier === 'pro'
+                ? 'PRO LAB (UNLIMITED + B2B)'
+                : `SIMPLE LAB (${simplePlanLimit}/MO)`}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('subscription')}
+              style={
+                isSubscriptionExpired
+                  ? RED_BLACK_RADIANT_BTN_STYLE
+                  : BLUE_BLACK_RADIANT_STYLE
+              }
+              className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+            >
+              {isSubscriptionExpired
+                ? 'Subscription left (0 days) — Subscribe'
+                : `Subscription left (${remainingDays} days)`}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowDevicesModal(true)}
+              style={BLUE_BLACK_RADIANT_STYLE}
+              className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+            >
+              🖥 Devices (1)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (machineInterfacingUnlocked && !isSubscriptionExpired) {
+                  setShowMachineModal(true);
+                } else {
+                  openUpgradeModal('pro');
+                }
+              }}
+              style={
+                machineInterfacingUnlocked && !isSubscriptionExpired
+                  ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                  : BLUE_BLACK_RADIANT_STYLE
+              }
+              className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+            >
+              {machineInterfacingUnlocked && !isSubscriptionExpired
+                ? '⚙ Machine Interface'
+                : '🔒 Machine Interface'}
             </button>
           </div>
         </header>
+
+        {drawerOpen && (
+          <div className="fixed inset-0 z-50 flex">
+            <div className="fixed inset-0 bg-black/65" onClick={() => setDrawerOpen(false)} />
+            <aside className="relative z-10 w-60 max-w-[82vw] h-full bg-slate-950 border-r border-blue-900/70 p-3 flex flex-col justify-between shadow-2xl">
+              <div className="space-y-2 overflow-y-auto pr-1">
+                <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                  <span className="text-xs font-extrabold tracking-wide text-blue-300 uppercase">
+                    Lab Navigation
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerOpen(false)}
+                    className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:text-white"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-1.5 pt-1">
+                  {navItems.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={tab.action}
+                      style={
+                        tab.isSelected
+                          ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                          : BLUE_BLACK_RADIANT_STYLE
+                      }
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-white truncate transition-transform hover:scale-[1.02]"
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-2 mt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsSubView('profile');
+                    setActiveTab('settings');
+                    setDrawerOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-bold border transition-colors ${
+                    activeTab === 'settings' && settingsSubView === 'profile'
+                      ? 'bg-slate-600 border-slate-400 text-white'
+                      : 'bg-slate-700/90 border-slate-600 text-slate-200 hover:bg-slate-600'
+                  }`}
+                >
+                  <span className="text-red-500 text-sm leading-none">⚙</span>
+                  <span>Settings</span>
+                </button>
+              </div>
+            </aside>
+          </div>
+        )}
 
         {isSubscriptionExpired ? (
           <div className="bg-slate-900 border-2 border-red-500/80 rounded-2xl p-6 md:p-10 text-center space-y-5 shadow-2xl">
@@ -2670,23 +3009,7 @@ export default function ClientLabPortal() {
             </div>
           </div>
         ) : (
-          <>
-            <nav className="flex items-center justify-start lg:justify-between gap-2 overflow-x-auto bg-slate-900/80 border border-slate-800 rounded-2xl p-2">
-              {navItems.map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={tab.action}
-                  style={
-                    tab.isSelected ? GREEN_BLACK_RADIANT_ACTIVE_STYLE : GREEN_BLACK_RADIANT_STYLE
-                  }
-                  className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </nav>
-
+          <main className="w-full space-y-4">
             {statusBanner && (
               <div
                 className={`p-3.5 rounded-xl border text-sm font-semibold flex items-center justify-between ${
@@ -2712,10 +3035,222 @@ export default function ClientLabPortal() {
               </div>
             ) : (
               <>
+                {activeTab === 'dashboard' && (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        {(
+                          [
+                            ['today', 'Today'],
+                            ['7d', '7 days'],
+                            ['30d', '30 days'],
+                            ['all', 'All Time'],
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => setDashRange(id)}
+                            style={
+                              dashRange === id
+                                ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                                : BLUE_BLACK_RADIANT_STYLE
+                            }
+                            className="px-3 py-1 rounded-lg text-xs font-bold text-white"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('enrollment')}
+                        style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                        className="px-4 py-1.5 rounded-lg text-xs font-extrabold text-white"
+                      >
+                        + New Patient Enrollment
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+                        <div className="text-xs text-slate-400">Total Patients</div>
+                        <div className="text-2xl font-extrabold text-white mt-1">
+                          {dashboardStats.totalPatients}
+                        </div>
+                        <div className="text-[11px] text-blue-300 mt-0.5">In selected period</div>
+                      </div>
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+                        <div className="text-xs text-slate-400">Revenue Collected</div>
+                        <div className="text-2xl font-extrabold text-emerald-300 mt-1">
+                          ₹{dashboardStats.revenueCollected.toLocaleString('en-IN')}
+                        </div>
+                        <div className="text-[11px] text-emerald-400/80 mt-0.5">Paid amount</div>
+                      </div>
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+                        <div className="text-xs text-slate-400">Pending Due</div>
+                        <div className="text-2xl font-extrabold text-amber-300 mt-1">
+                          ₹{dashboardStats.pendingDue.toLocaleString('en-IN')}
+                        </div>
+                        <div className="text-[11px] text-amber-400/80 mt-0.5">Unpaid / credit</div>
+                      </div>
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+                        <div className="text-xs text-slate-400">Reports Ready</div>
+                        <div className="text-2xl font-extrabold text-cyan-300 mt-1">
+                          {dashboardStats.reportsReady} / {dashboardStats.totalPatients}
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">Results completed</div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                      <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4">
+                        <div>
+                          <h2 className="text-sm font-bold text-white">Daily Patient Volume</h2>
+                          <p className="text-xs text-slate-400">Last 7 days enrolled patients</p>
+                        </div>
+
+                        <div className="flex items-end justify-between gap-2 h-44 pt-4">
+                          {dashboardStats.last7Days.map((day) => {
+                            const pct = Math.max(
+                              8,
+                              Math.round((day.count / dashboardStats.maxCount) * 100)
+                            );
+                            return (
+                              <div
+                                key={day.iso}
+                                className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end"
+                              >
+                                <span className="text-[11px] font-bold text-slate-200">
+                                  {day.count}
+                                </span>
+                                <div
+                                  className="w-full max-w-[44px] rounded-t-lg bg-gradient-to-t from-blue-700 to-sky-400 transition-all"
+                                  style={{ height: `${day.count === 0 ? 4 : pct}%` }}
+                                  title={`${day.iso}: ${day.count} patients`}
+                                />
+                                <span className="text-[11px] text-slate-400">{day.label}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 flex flex-col justify-between space-y-3">
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between">
+                            <h2 className="text-sm font-bold text-white">
+                              {planTier === 'pro' ? 'Pro Lab Status' : 'Simple Lab Quota'}
+                            </h2>
+                            <span className="text-[11px] font-semibold text-emerald-300">
+                              Active
+                            </span>
+                          </div>
+
+                          {planTier === 'pro' ? (
+                            <div className="space-y-2 text-xs">
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">Patient Entries</span>
+                                <span className="font-bold text-emerald-300">Unlimited</span>
+                              </div>
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">B2B Partners</span>
+                                <span className="font-bold text-white">{b2bPartners.length}</span>
+                              </div>
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">B2B Receivable</span>
+                                <span className="font-bold text-amber-300">
+                                  ₹{dashboardStats.totalB2BReceivable.toLocaleString('en-IN')}
+                                </span>
+                              </div>
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">Subscription Left</span>
+                                <span className="font-bold text-blue-300">
+                                  {remainingDays} days
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="space-y-2 text-xs">
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">Monthly Used</span>
+                                <span className="font-bold text-white">
+                                  {monthlyPatientsCount} / {baseMonthlyAllowance}
+                                </span>
+                              </div>
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">Extra Credits</span>
+                                <span className="font-bold text-amber-300">
+                                  {remainingExtraCredits}
+                                </span>
+                              </div>
+                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
+                                <span className="text-slate-400">Subscription Left</span>
+                                <span className="font-bold text-blue-300">
+                                  {remainingDays} days
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('subscription')}
+                          style={BLUE_BLACK_RADIANT_STYLE}
+                          className="w-full py-2 rounded-lg text-xs font-bold text-white"
+                        >
+                          Manage Plan &amp; Credits
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
+                      <div>
+                        <h2 className="text-sm font-bold text-white">Department Breakdown</h2>
+                        <p className="text-xs text-slate-400">
+                          Tests billed and revenue by department
+                        </p>
+                      </div>
+
+                      {dashboardStats.departments.length === 0 ? (
+                        <p className="text-xs text-slate-400">
+                          No tests billed in this period yet. Enroll a patient to see live statistics.
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs border-collapse">
+                            <thead>
+                              <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
+                                <th className="py-2 px-3">Department</th>
+                                <th className="py-2 px-3">Tests Count</th>
+                                <th className="py-2 px-3 text-right">Revenue (₹)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {dashboardStats.departments.map((d) => (
+                                <tr key={d.dept} className="hover:bg-slate-800/40">
+                                  <td className="py-2.5 px-3 font-medium text-slate-200">
+                                    {d.dept}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-slate-300">{d.tests}</td>
+                                  <td className="py-2.5 px-3 text-right font-semibold text-emerald-300">
+                                    ₹{d.revenue.toLocaleString('en-IN')}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {activeTab === 'enrollment' && (
                   <form
                     onSubmit={handleEnrollAndProceedToBilling}
-                    className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl"
+                    className="w-full bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl"
                   >
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-3">
                       <div>
@@ -3025,21 +3560,12 @@ export default function ClientLabPortal() {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-800/80">
-                      <button
-                        type="button"
-                        onClick={() => setShowBillCalcModal(true)}
-                        style={SKY_RED_GRADIENT_BTN_STYLE}
-                        className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
-                      >
-                        Bill Calculate
-                      </button>
-
+                    <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-800/80">
                       <button
                         type="button"
                         onClick={handleResetEnrollmentForm}
                         style={RED_WHITE_GRADIENT_BTN_STYLE}
-                        className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-slate-950 transition-transform hover:scale-[1.02]"
+                        className="px-4 py-1.5 rounded-lg font-extrabold text-xs text-slate-950 transition-transform hover:scale-[1.02]"
                       >
                         Reset
                       </button>
@@ -3052,7 +3578,7 @@ export default function ClientLabPortal() {
                             ? ORANGE_PACKAGE_PILL_STYLE
                             : GREEN_BLACK_RADIANT_ACTIVE_STYLE
                         }
-                        className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02] disabled:opacity-75"
+                        className="px-4 py-1.5 rounded-lg font-extrabold text-xs text-white transition-transform hover:scale-[1.02] disabled:opacity-75"
                       >
                         {isMonthlyQuotaReached
                           ? `Monthly Limit Reached (${totalMonthlyAllowance}/mo)`
@@ -3139,7 +3665,9 @@ export default function ClientLabPortal() {
                                 className="p-3.5 rounded-xl text-left flex flex-col justify-between gap-2 transition-transform hover:scale-[1.02]"
                               >
                                 <div>
-                                  <div className="text-sm font-extrabold text-white">{pkg.name}</div>
+                                  <div className="text-sm font-extrabold text-white">
+                                    {pkg.name}
+                                  </div>
                                   <div className="text-xs text-orange-100/85 mt-1">
                                     {pkg.description}
                                   </div>
@@ -3283,7 +3811,9 @@ export default function ClientLabPortal() {
                       <div className="border-t border-white/20 pt-3 space-y-2 text-sm">
                         <div className="flex justify-between">
                           <span className="text-slate-200">Subtotal:</span>
-                          <span className="font-bold text-white">₹{subtotalAmount.toFixed(2)}</span>
+                          <span className="font-bold text-white">
+                            ₹{subtotalAmount.toFixed(2)}
+                          </span>
                         </div>
 
                         <div className="flex items-center justify-between gap-2">
@@ -3317,7 +3847,9 @@ export default function ClientLabPortal() {
                         </div>
 
                         <div className="pt-1">
-                          <label className="block text-xs text-slate-200 mb-1">Payment Mode</label>
+                          <label className="block text-xs text-slate-200 mb-1">
+                            Payment Mode
+                          </label>
                           <select
                             value={paymentMode}
                             onChange={(e) => setPaymentMode(e.target.value as any)}
@@ -3367,13 +3899,15 @@ export default function ClientLabPortal() {
                           Today&apos;s Patient Summary ({todayStr})
                         </h2>
                         <p className="text-xs text-slate-400">
-                          Enter results, clear Pending/Credit to Paid, and print or download reports, bills &amp; barcodes.
+                          Click any patient row to expand actions, enter results, clear Pending/Credit to Paid, or print/download.
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          onClick={() => generateBarcodeLabels(todaysPatients, labProfile.lab_name, false)}
+                          onClick={() =>
+                            generateBarcodeLabels(todaysPatients, labProfile.lab_name, false)
+                          }
                           style={ROYAL_BLUE_YELLOW_BTN_STYLE}
                           className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white"
                         >
@@ -3381,7 +3915,9 @@ export default function ClientLabPortal() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => generateBarcodeLabels(todaysPatients, labProfile.lab_name, true)}
+                          onClick={() =>
+                            generateBarcodeLabels(todaysPatients, labProfile.lab_name, true)
+                          }
                           style={ROYAL_BLUE_YELLOW_BTN_STYLE}
                           className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white"
                         >
@@ -3393,8 +3929,9 @@ export default function ClientLabPortal() {
                     {todaysPatients.length === 0 ? (
                       <p className="text-sm text-slate-400">No patients registered for today yet.</p>
                     ) : (
-                      <div className="space-y-3">
+                      <div className="space-y-2">
                         {todaysPatients.map((p) => {
+                          const isTodayOpen = expandedTodayPatientId === p.id;
                           const isReportMenuOpen = openReportMenuId === p.id;
                           const isBillMenuOpen = openBillMenuId === p.id;
                           const isBarcodeTokenMenuOpen = openBarcodeTokenMenuId === p.id;
@@ -3404,90 +3941,148 @@ export default function ClientLabPortal() {
                           return (
                             <div
                               key={p.id}
-                              className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3"
+                              className="bg-slate-950/90 border border-slate-800 rounded-xl overflow-hidden"
                             >
-                              <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
-                                <div>
-                                  <span className="font-mono text-xs font-bold text-blue-300 mr-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedTodayPatientId(isTodayOpen ? null : p.id)
+                                }
+                                className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-900/70"
+                              >
+                                <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
+                                  <span className="font-mono text-[11px] font-medium text-blue-300 bg-blue-950/70 border border-blue-800/70 px-2 py-0.5 rounded">
                                     {p.reg_no}
                                   </span>
-                                  <span className="font-bold text-white text-base">
+                                  <span className="font-medium text-slate-200 truncate">
                                     {p.title} {p.patient_name}
                                   </span>
-                                  <span className="text-xs text-slate-400 ml-2">
+                                  <span className="text-[11px] text-slate-400">
                                     ({p.age} {p.age_unit}/{p.gender}) • Dr: {p.referring_doctor}
                                     {p.phone ? ` • Mob: ${p.phone}` : ''}
                                   </span>
                                 </div>
-                                <div className="flex flex-wrap items-center gap-2 text-xs">
-                                  <span className="px-2.5 py-1 rounded-full bg-blue-950 border border-blue-700 text-blue-200 font-bold">
+                                <div className="flex items-center gap-2 text-[11px]">
+                                  <span className="px-2 py-0.5 rounded-full bg-blue-950/80 border border-blue-800 text-blue-200">
                                     {p.sample_status}
                                   </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (isPending) handleClearPendingCredit(p);
-                                    }}
-                                    title={
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full border ${
                                       isPending
-                                        ? 'Click to Clear Pending / Credit & Mark Paid'
-                                        : 'Paid'
-                                    }
-                                    className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-transform ${
-                                      isPending
-                                        ? 'bg-amber-950/90 border-amber-400 text-amber-200 hover:scale-[1.03] cursor-pointer'
+                                        ? 'bg-amber-950/80 border-amber-500/70 text-amber-200'
                                         : 'bg-slate-900 border-slate-700 text-emerald-300'
                                     }`}
                                   >
                                     Net ₹{p.net_payable} ({p.payment_status})
-                                    {isPending ? ' • Mark Paid' : ''}
-                                  </button>
+                                  </span>
+                                  <span className="text-slate-400">{isTodayOpen ? '▲' : '▼'}</span>
                                 </div>
-                              </div>
+                              </button>
 
-                              <div className="text-xs text-slate-300">
-                                <strong>Tests:</strong>{' '}
-                                {p.tests.length > 0
-                                  ? p.tests.map((t) => t.name).join(', ')
-                                  : 'No tests billed yet'}
-                              </div>
+                              {isTodayOpen && (
+                                <div className="px-3.5 pb-3 pt-2 border-t border-slate-800 space-y-2.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+                                    <div>
+                                      <strong>Tests:</strong>{' '}
+                                      {p.tests.length > 0
+                                        ? p.tests.map((t) => t.name).join(', ')
+                                        : 'No tests billed yet'}
+                                    </div>
+                                    {isPending && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleClearPendingCredit(p)}
+                                        className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-950/90 border border-amber-400 text-amber-200"
+                                      >
+                                        Mark Paid
+                                      </button>
+                                    )}
+                                  </div>
 
-                              <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 pt-1 relative">
-                                <button
-                                  type="button"
-                                  onClick={() => openResultEntryModal(p)}
-                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                  className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
-                                >
-                                  {p.results_entered ? 'EDIT / VIEW RESULT' : 'ENTER TEST RESULT'}
-                                </button>
+                                  <div className="flex flex-wrap items-center gap-2 pt-1 overflow-x-auto pb-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => openResultEntryModal(p)}
+                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                    >
+                                      {p.results_entered
+                                        ? 'EDIT / VIEW RESULT'
+                                        : 'ENTER TEST RESULT'}
+                                    </button>
 
-                                <button
-                                  type="button"
-                                  onClick={() => handleWhatsAppShare(p)}
-                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                  className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
-                                >
-                                  WHATSAPP SHARE
-                                </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleWhatsAppShare(p)}
+                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                    >
+                                      WHATSAPP SHARE
+                                    </button>
 
-                                <div className="relative shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenReportMenuId(isReportMenuOpen ? null : p.id);
-                                      setOpenBillMenuId(null);
-                                      setOpenBarcodeTokenMenuId(null);
-                                      setOpenEditDeleteMenuId(null);
-                                    }}
-                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                                  >
-                                    A4 PRINT/DOWNLOAD ▾
-                                  </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenReportMenuId(isReportMenuOpen ? null : p.id);
+                                        setOpenBillMenuId(null);
+                                        setOpenBarcodeTokenMenuId(null);
+                                        setOpenEditDeleteMenuId(null);
+                                      }}
+                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                    >
+                                      A4 PRINT/DOWNLOAD {isReportMenuOpen ? '▲' : '▾'}
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenBillMenuId(isBillMenuOpen ? null : p.id);
+                                        setOpenReportMenuId(null);
+                                        setOpenBarcodeTokenMenuId(null);
+                                        setOpenEditDeleteMenuId(null);
+                                      }}
+                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                    >
+                                      BILL {isBillMenuOpen ? '▲' : '▾'}
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenBarcodeTokenMenuId(
+                                          isBarcodeTokenMenuOpen ? null : p.id
+                                        );
+                                        setOpenReportMenuId(null);
+                                        setOpenBillMenuId(null);
+                                        setOpenEditDeleteMenuId(null);
+                                      }}
+                                      style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                    >
+                                      BARCODE / TOKEN {isBarcodeTokenMenuOpen ? '▲' : '▾'}
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenEditDeleteMenuId(
+                                          isEditDeleteMenuOpen ? null : p.id
+                                        );
+                                        setOpenReportMenuId(null);
+                                        setOpenBillMenuId(null);
+                                        setOpenBarcodeTokenMenuId(null);
+                                      }}
+                                      style={RED_BLACK_RADIANT_BTN_STYLE}
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap shrink-0 transition-transform hover:scale-[1.02]"
+                                    >
+                                      EDIT/DELETE {isEditDeleteMenuOpen ? '▲' : '▾'}
+                                    </button>
+                                  </div>
 
                                   {isReportMenuOpen && (
-                                    <div className="absolute left-0 mt-1.5 z-30 w-60 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                    <div className="rounded-xl border border-yellow-400/60 bg-slate-900 p-2.5 flex flex-wrap gap-2">
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -3497,7 +4092,7 @@ export default function ClientLabPortal() {
                                             previousResults: getPreviousPatientResults(p),
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
                                       >
                                         Print A4 (With Letterhead)
                                       </button>
@@ -3510,7 +4105,7 @@ export default function ClientLabPortal() {
                                             previousResults: getPreviousPatientResults(p),
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
                                       >
                                         Print A4 (Without Letterhead)
                                       </button>
@@ -3524,7 +4119,7 @@ export default function ClientLabPortal() {
                                             previousResults: getPreviousPatientResults(p),
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
                                       >
                                         Download A4 PDF (With Letterhead)
                                       </button>
@@ -3538,31 +4133,15 @@ export default function ClientLabPortal() {
                                             previousResults: getPreviousPatientResults(p),
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
                                       >
                                         Download A4 PDF (Without Letterhead)
                                       </button>
                                     </div>
                                   )}
-                                </div>
-
-                                <div className="relative shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBillMenuId(isBillMenuOpen ? null : p.id);
-                                      setOpenReportMenuId(null);
-                                      setOpenBarcodeTokenMenuId(null);
-                                      setOpenEditDeleteMenuId(null);
-                                    }}
-                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                                  >
-                                    BILL ▾
-                                  </button>
 
                                   {isBillMenuOpen && (
-                                    <div className="absolute left-0 mt-1.5 z-30 w-52 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                    <div className="rounded-xl border border-yellow-400/60 bg-slate-900 p-2.5 flex flex-wrap gap-2">
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -3573,7 +4152,7 @@ export default function ClientLabPortal() {
                                             downloadOnly: false,
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
                                       >
                                         Print A4 Bill
                                       </button>
@@ -3587,7 +4166,7 @@ export default function ClientLabPortal() {
                                             downloadOnly: false,
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
                                       >
                                         Print A5 Bill
                                       </button>
@@ -3601,7 +4180,7 @@ export default function ClientLabPortal() {
                                             downloadOnly: true,
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
                                       >
                                         Download A4 Bill
                                       </button>
@@ -3615,38 +4194,22 @@ export default function ClientLabPortal() {
                                             downloadOnly: true,
                                           });
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
                                       >
                                         Download A5 Bill
                                       </button>
                                     </div>
                                   )}
-                                </div>
-
-                                <div className="relative shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenBarcodeTokenMenuId(isBarcodeTokenMenuOpen ? null : p.id);
-                                      setOpenReportMenuId(null);
-                                      setOpenBillMenuId(null);
-                                      setOpenEditDeleteMenuId(null);
-                                    }}
-                                    style={ROYAL_BLUE_YELLOW_BTN_STYLE}
-                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                                  >
-                                    BARCODE / TOKEN ▾
-                                  </button>
 
                                   {isBarcodeTokenMenuOpen && (
-                                    <div className="absolute left-0 mt-1.5 z-30 w-52 bg-slate-900 border border-yellow-400/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                    <div className="rounded-xl border border-yellow-400/60 bg-slate-900 p-2.5 flex flex-wrap gap-2">
                                       <button
                                         type="button"
                                         onClick={() => {
                                           setOpenBarcodeTokenMenuId(null);
                                           generateBarcodeLabels([p], labProfile.lab_name, false);
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
                                       >
                                         Print Barcode
                                       </button>
@@ -3656,7 +4219,7 @@ export default function ClientLabPortal() {
                                           setOpenBarcodeTokenMenuId(null);
                                           generateBarcodeLabels([p], labProfile.lab_name, true);
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
                                       >
                                         Download Barcode
                                       </button>
@@ -3664,9 +4227,13 @@ export default function ClientLabPortal() {
                                         type="button"
                                         onClick={() => {
                                           setOpenBarcodeTokenMenuId(null);
-                                          generateSampleCollectionSlip(p, labProfile.lab_name, false);
+                                          generateSampleCollectionSlip(
+                                            p,
+                                            labProfile.lab_name,
+                                            false
+                                          );
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-900/80 hover:bg-indigo-700"
                                       >
                                         Print Token Slip
                                       </button>
@@ -3674,40 +4241,28 @@ export default function ClientLabPortal() {
                                         type="button"
                                         onClick={() => {
                                           setOpenBarcodeTokenMenuId(null);
-                                          generateSampleCollectionSlip(p, labProfile.lab_name, true);
+                                          generateSampleCollectionSlip(
+                                            p,
+                                            labProfile.lab_name,
+                                            true
+                                          );
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
+                                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-yellow-200 bg-slate-800 hover:bg-slate-700"
                                       >
                                         Download Token Slip
                                       </button>
                                     </div>
                                   )}
-                                </div>
-
-                                <div className="relative shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenEditDeleteMenuId(isEditDeleteMenuOpen ? null : p.id);
-                                      setOpenReportMenuId(null);
-                                      setOpenBillMenuId(null);
-                                      setOpenBarcodeTokenMenuId(null);
-                                    }}
-                                    style={RED_BLACK_RADIANT_BTN_STYLE}
-                                    className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
-                                  >
-                                    EDIT/DELETE ▾
-                                  </button>
 
                                   {isEditDeleteMenuOpen && (
-                                    <div className="absolute right-0 mt-1.5 z-30 w-56 bg-slate-950 border border-red-500/70 rounded-xl p-2 space-y-1.5 shadow-2xl">
+                                    <div className="rounded-xl border border-red-500/70 bg-red-950/30 p-3 flex flex-wrap items-center gap-2">
                                       <button
                                         type="button"
                                         onClick={() => {
                                           setOpenEditDeleteMenuId(null);
                                           handleAddMoreTestsForPatient(p);
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-red-950/80 hover:bg-red-800"
+                                        className="px-3.5 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-900/80 hover:bg-blue-700"
                                       >
                                         + Add More Test
                                       </button>
@@ -3717,7 +4272,7 @@ export default function ClientLabPortal() {
                                           setOpenEditDeleteMenuId(null);
                                           openEditPatientModal(p);
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-red-950/80 hover:bg-red-800"
+                                        className="px-3.5 py-1.5 rounded-lg text-xs font-bold text-white bg-amber-900/80 hover:bg-amber-700"
                                       >
                                         ✎ Edit Patient Details
                                       </button>
@@ -3727,14 +4282,15 @@ export default function ClientLabPortal() {
                                           setOpenEditDeleteMenuId(null);
                                           setCancellingPatient(p);
                                         }}
-                                        className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-bold text-red-200 bg-red-900/70 hover:bg-red-700"
+                                        style={RED_BLACK_RADIANT_BTN_STYLE}
+                                        className="px-3.5 py-1.5 rounded-lg text-xs font-bold text-white"
                                       >
                                         🗑 Delete Patient (With Reason)
                                       </button>
                                     </div>
                                   )}
                                 </div>
-                              </div>
+                              )}
                             </div>
                           );
                         })}
@@ -3751,10 +4307,31 @@ export default function ClientLabPortal() {
                           Patient Summary Details ({archivedPatients.length} Records)
                         </h2>
                         <p className="text-xs text-slate-400">
-                          Date-wise list — click any patient name to open details, billing, results &amp; actions.
+                          {summaryMode === 'date'
+                            ? 'Date-wise'
+                            : summaryMode === 'month'
+                            ? 'Month-wise'
+                            : 'Year-wise'}{' '}
+                          list — click any patient name to open details, billing, results &amp; actions.
                         </p>
                       </div>
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center gap-1">
+                          {(['date', 'month', 'year'] as const).map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => setSummaryMode(mode)}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium capitalize border ${
+                                summaryMode === mode
+                                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                                  : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {mode}-wise
+                            </button>
+                          ))}
+                        </div>
                         <input
                           type="date"
                           value={historyDateFilter}
@@ -3819,7 +4396,7 @@ export default function ClientLabPortal() {
                                   </span>
                                 </div>
                                 <span className="text-xs font-bold text-emerald-300">
-                                  Day Total: ₹{dateTotal.toFixed(0)}
+                                  Total: ₹{dateTotal.toFixed(0)}
                                 </span>
                               </button>
 
@@ -3830,13 +4407,13 @@ export default function ClientLabPortal() {
                                     const isHistoryMenuOpen = openHistoryReportMenuId === p.id;
 
                                     return (
-                                      <div key={p.id} className="p-3.5 space-y-3">
+                                      <div key={p.id} className="px-3 py-2 space-y-2">
                                         <div className="flex flex-wrap items-center justify-between gap-2">
                                           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                                             <span className="text-xs font-mono text-slate-500 w-5">
                                               {idx + 1}.
                                             </span>
-                                            <span className="font-mono text-[11px] font-bold text-blue-300 bg-blue-950/70 border border-blue-800/80 px-2 py-0.5 rounded">
+                                            <span className="font-mono text-[11px] font-medium text-blue-300 bg-blue-950/70 border border-blue-800/80 px-2 py-0.5 rounded">
                                               {p.reg_no}
                                             </span>
                                             <button
@@ -3844,22 +4421,21 @@ export default function ClientLabPortal() {
                                               onClick={() =>
                                                 setExpandedSummaryPatientId(isOpen ? null : p.id)
                                               }
-                                              className="text-left font-extrabold text-sm sm:text-base text-emerald-300 hover:text-white underline-offset-4 hover:underline cursor-pointer"
+                                              className="text-left font-medium text-xs text-slate-200 hover:text-white hover:underline cursor-pointer"
                                             >
                                               {p.title} {p.patient_name}
                                             </button>
-                                            <span className="text-xs text-slate-400">
+                                            <span className="text-[11px] text-slate-400">
                                               ({p.age} {p.age_unit} / {p.gender})
                                             </span>
                                           </div>
-
                                           <div className="flex items-center gap-2 text-xs">
-                                            <span className="px-2.5 py-1 rounded-full bg-slate-900 border border-slate-700 text-slate-200 font-semibold">
+                                            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-300 text-[11px]">
                                               Net ₹{Number(p.net_payable || 0).toFixed(0)} •{' '}
                                               <span
                                                 className={
                                                   p.payment_status === 'Paid'
-                                                    ? 'text-emerald-400'
+                                                    ? 'text-emerald-300'
                                                     : 'text-amber-300'
                                                 }
                                               >
@@ -3871,7 +4447,7 @@ export default function ClientLabPortal() {
                                               onClick={() =>
                                                 setExpandedSummaryPatientId(isOpen ? null : p.id)
                                               }
-                                              className="text-xs font-bold text-slate-400 hover:text-white px-2 py-1"
+                                              className="text-[11px] font-medium text-slate-400 hover:text-white px-2 py-1"
                                             >
                                               {isOpen ? 'Close ▲' : 'Open ▼'}
                                             </button>
@@ -3894,18 +4470,8 @@ export default function ClientLabPortal() {
                                                   {p.phone || '—'}
                                                 </span>
                                                 <span>
-                                                  <strong className="text-slate-400">Address:</strong>{' '}
-                                                  {p.address || '—'}
-                                                </span>
-                                                <span>
                                                   <strong className="text-slate-400">Doctor:</strong>{' '}
                                                   {p.referring_doctor || 'Self'}
-                                                </span>
-                                                <span>
-                                                  <strong className="text-slate-400">Status:</strong>{' '}
-                                                  <span className="text-blue-300 font-semibold">
-                                                    {p.sample_status}
-                                                  </span>
                                                 </span>
                                               </div>
 
@@ -4010,117 +4576,56 @@ export default function ClientLabPortal() {
                                               </div>
                                             </div>
 
-                                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs border-b border-slate-800 pb-3">
-                                              <div>
-                                                <span className="text-slate-400 block">
-                                                  Subtotal / Discount
-                                                </span>
-                                                <strong className="text-white">
-                                                  ₹{Number(p.subtotal || 0).toFixed(2)} / -₹
-                                                  {Number(p.discount || 0).toFixed(2)}
-                                                </strong>
-                                              </div>
-                                              <div>
-                                                <span className="text-slate-400 block">
-                                                  Net / Paid / Due
-                                                </span>
-                                                <strong className="text-emerald-300">
-                                                  ₹{Number(p.net_payable || 0).toFixed(2)} / ₹
-                                                  {Number(p.paid_amount || 0).toFixed(2)} / ₹
-                                                  {Number(p.balance_due || 0).toFixed(2)}
-                                                </strong>
-                                              </div>
-                                              <div>
-                                                <span className="text-slate-400 block">
-                                                  Sample Collected
-                                                </span>
-                                                <strong className="text-slate-200">
-                                                  {p.sample_collected_at
-                                                    ? new Date(p.sample_collected_at).toLocaleString()
-                                                    : p.visit_date}
-                                                </strong>
-                                              </div>
-                                              <div>
-                                                <span className="text-slate-400 block">
-                                                  Report Generated
-                                                </span>
-                                                <strong className="text-slate-200">
-                                                  {p.report_generated_at
-                                                    ? new Date(p.report_generated_at).toLocaleString()
-                                                    : 'Pending'}
-                                                </strong>
-                                              </div>
-                                            </div>
-
-                                            <div className="text-xs text-slate-300">
-                                              <strong>Investigations ({p.tests.length}):</strong>{' '}
-                                              {p.tests
-                                                .map((t) => `${t.name} (₹${t.price})`)
-                                                .join(', ') || '—'}
-                                            </div>
-
-                                            <div className="space-y-2">
-                                              <div className="text-xs font-bold uppercase text-blue-300">
-                                                Complete Parameter &amp; Result Summary
-                                              </div>
-                                              {p.tests.length === 0 ? (
-                                                <p className="text-xs text-slate-400">
-                                                  No tests billed for this patient yet.
-                                                </p>
-                                              ) : (
-                                                p.tests.map((test) => (
-                                                  <div
-                                                    key={test.id}
-                                                    className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1.5"
-                                                  >
-                                                    <div className="text-xs font-bold text-emerald-300">
-                                                      {test.name} ({test.department} •{' '}
-                                                      {test.sampleType})
-                                                    </div>
-                                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
-                                                      {test.parameters.map((param) => {
-                                                        const val = p.results?.[param.id] ?? '';
-                                                        const flag = evaluateParameterFlag(
-                                                          val,
-                                                          param,
-                                                          p.gender,
-                                                          Number(p.age) || undefined
-                                                        );
-                                                        const isAbn = Boolean(val) && flag !== 'N';
-                                                        return (
-                                                          <div
-                                                            key={param.id}
-                                                            className={`rounded px-2.5 py-1.5 border flex items-center justify-between gap-2 ${
-                                                              isAbn
-                                                                ? 'bg-red-950/60 border-red-500/60 text-white'
-                                                                : 'bg-slate-900 border-slate-800 text-slate-200'
-                                                            }`}
-                                                          >
-                                                            <span className="truncate">
-                                                              {param.name}:
+                                            {p.tests.map((test) => (
+                                              <div
+                                                key={test.id}
+                                                className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1.5"
+                                              >
+                                                <div className="text-xs font-bold text-emerald-300">
+                                                  {test.name} ({test.department} • {test.sampleType})
+                                                </div>
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                                                  {test.parameters.map((param) => {
+                                                    const val = p.results?.[param.id] ?? '';
+                                                    const flag = evaluateSmartFlag(
+                                                      val,
+                                                      param,
+                                                      p.gender,
+                                                      Number(p.age) || undefined
+                                                    );
+                                                    const isAbn = Boolean(val) && flag !== 'N';
+                                                    return (
+                                                      <div
+                                                        key={param.id}
+                                                        className={`rounded px-2.5 py-1.5 border flex items-center justify-between gap-2 ${
+                                                          isAbn
+                                                            ? 'bg-red-950/60 border-red-500/60 text-white'
+                                                            : 'bg-slate-900 border-slate-800 text-slate-200'
+                                                        }`}
+                                                      >
+                                                        <span className="truncate">
+                                                          {param.name}:
+                                                        </span>
+                                                        <span
+                                                          className={
+                                                            isAbn
+                                                              ? 'font-black shrink-0 text-white'
+                                                              : 'font-normal shrink-0 text-slate-200'
+                                                          }
+                                                        >
+                                                          {val || 'Pending'} {param.unit}
+                                                          {isAbn && (
+                                                            <span className="ml-1.5 font-black text-amber-300">
+                                                              [{flag}]
                                                             </span>
-                                                            <span
-                                                              className={
-                                                                isAbn
-                                                                  ? 'font-bold shrink-0 text-white'
-                                                                  : 'font-normal shrink-0 text-slate-200'
-                                                              }
-                                                            >
-                                                              {val || 'Pending'} {param.unit}
-                                                              {isAbn && (
-                                                                <span className="ml-1.5 text-red-400 font-black">
-                                                                  [{flag}]
-                                                                </span>
-                                                              )}
-                                                            </span>
-                                                          </div>
-                                                        );
-                                                      })}
-                                                    </div>
-                                                  </div>
-                                                ))
-                                              )}
-                                            </div>
+                                                          )}
+                                                        </span>
+                                                      </div>
+                                                    );
+                                                  })}
+                                                </div>
+                                              </div>
+                                            ))}
                                           </div>
                                         )}
                                       </div>
@@ -4297,394 +4802,703 @@ export default function ClientLabPortal() {
                   </div>
                 )}
 
-                {activeTab === 'settings' && (
-                  <form
-                    onSubmit={handleSaveLabBrandingSettings}
-                    className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-6 shadow-xl"
-                  >
-                    <h2 className="text-lg font-bold text-white border-b border-slate-800 pb-2">
-                      Letterhead Branding, ISO / Certificate Logo, Timings &amp; Signatures
-                    </h2>
+                {activeTab === 'subscription' && (
+                  <div className="w-full bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl">
+                    <div className="border-b border-slate-800 pb-3 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-lg font-bold text-white">
+                          Subscription Plans &amp; Pricing
+                        </h2>
+                        <p className="text-xs text-slate-400">
+                          Current Status:{' '}
+                          <strong className="text-emerald-300">
+                            {planTier === 'pro' ? 'Pro Lab (Unlimited + B2B)' : 'Simple Lab'}
+                          </strong>{' '}
+                          • Subscription left:{' '}
+                          <strong className="text-amber-300">{remainingDays} days</strong>
+                        </p>
+                      </div>
+                    </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div className="space-y-3">
+                      <div className="rounded-2xl border border-emerald-700/60 bg-slate-950/90 p-5 space-y-4">
                         <div>
-                          <label className="block text-xs font-semibold text-blue-300 mb-1">
-                            Lab Name on Letterhead (Big Letters)
-                          </label>
-                          <input
-                            type="text"
-                            value={labProfile.print_lab_name || ''}
-                            onChange={(e) =>
-                              setLabProfile({ ...labProfile, print_lab_name: e.target.value })
-                            }
-                            className={INPUT_FIELD_CLASS}
-                          />
+                          <h3 className="text-base font-extrabold text-emerald-300">
+                            Simple Lab ({simplePlanLimit} entries/month)
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            Standard patient enrollment, billing &amp; reporting.
+                          </p>
                         </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <div>
-                            <label className="block text-[11px] font-semibold text-blue-300 mb-1">
-                              Lab Name Font Style (Letterhead)
-                            </label>
-                            <select
-                              value={labProfile.lab_name_font || 'Arial, Helvetica, sans-serif'}
-                              onChange={(e) =>
-                                setLabProfile({ ...labProfile, lab_name_font: e.target.value })
-                              }
-                              className={INPUT_FIELD_CLASS}
-                            >
-                              {LAB_NAME_FONT_OPTIONS.map((f) => (
-                                <option key={f.value} value={f.value}>
-                                  {f.label}
-                                </option>
-                              ))}
-                            </select>
+                        <div className="space-y-2 text-xs text-slate-200">
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Monthly (30 days)</span>
+                            <span className="font-bold text-white">
+                              ₹{platformConfig.plan_monthly_price}
+                            </span>
                           </div>
-
-                          <div>
-                            <label className="block text-[11px] font-semibold text-blue-300 mb-1">
-                              Lab Name Color (Letterhead)
-                            </label>
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="color"
-                                value={labProfile.lab_name_color || '#1e3a8a'}
-                                onChange={(e) =>
-                                  setLabProfile({ ...labProfile, lab_name_color: e.target.value })
-                                }
-                                className="h-9 w-12 rounded border border-slate-600 bg-slate-950 cursor-pointer"
-                              />
-                              <select
-                                value={labProfile.lab_name_color || '#1e3a8a'}
-                                onChange={(e) =>
-                                  setLabProfile({ ...labProfile, lab_name_color: e.target.value })
-                                }
-                                className={INPUT_FIELD_CLASS}
-                              >
-                                {LAB_NAME_COLOR_PRESETS.map((c) => (
-                                  <option key={c.hex} value={c.hex}>
-                                    {c.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Quarterly (90 days)</span>
+                            <span className="font-bold text-white">
+                              ₹{platformConfig.plan_quarterly_price}
+                            </span>
+                          </div>
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Yearly (365 days)</span>
+                            <span className="font-bold text-white">
+                              ₹{platformConfig.plan_yearly_price}
+                            </span>
                           </div>
                         </div>
-
-                        <div className="rounded-xl bg-white p-3 border border-slate-300">
-                          <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">
-                            Letterhead Lab Name Live Preview:
-                          </div>
-                          <div
-                            style={{
-                              fontFamily:
-                                labProfile.lab_name_font || 'Arial, Helvetica, sans-serif',
-                              color: labProfile.lab_name_color || '#1e3a8a',
-                            }}
-                            className="text-lg font-black tracking-wide uppercase"
+                        <div className="space-y-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('starter')}
+                            style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                            className="w-full py-2 rounded-xl text-xs font-extrabold text-white"
                           >
-                            {labProfile.print_lab_name || labProfile.lab_name}
+                            Choose Simple Lab Plan
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('credits')}
+                            style={ORANGE_PACKAGE_PILL_STYLE}
+                            className="w-full py-2 rounded-xl text-xs font-extrabold text-white"
+                          >
+                            Buy Extra Enrollment Credits (+{platformConfig.credit_pack_entries} for ₹
+                            {platformConfig.credit_pack_price})
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded-2xl border border-orange-500/70 bg-slate-950/90 p-5 space-y-4">
+                        <div>
+                          <h3 className="text-base font-extrabold text-orange-300">
+                            Pro Lab (Unlimited + B2B + Machine Interface)
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            Unlimited patients, B2B partner portal &amp; analyzer integration.
+                          </p>
+                        </div>
+                        <div className="space-y-2 text-xs text-slate-200">
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Monthly (30 days)</span>
+                            <span className="font-bold text-white">
+                              ₹{platformConfig.pro_monthly_price}
+                            </span>
+                          </div>
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Quarterly (90 days)</span>
+                            <span className="font-bold text-white">
+                              ₹{platformConfig.pro_quarterly_price}
+                            </span>
+                          </div>
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Yearly (365 days)</span>
+                            <span className="font-bold text-white">
+                              ₹{platformConfig.pro_yearly_price}
+                            </span>
                           </div>
                         </div>
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-semibold text-blue-300 mb-1">
-                          Lab Address (Shown Under Lab Name)
-                        </label>
-                        <input
-                          type="text"
-                          value={labProfile.address || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, address: e.target.value })
-                          }
-                          className={INPUT_FIELD_CLASS}
-                        />
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('pro')}
+                            style={ORANGE_PACKAGE_PILL_STYLE}
+                            className="w-full py-2 rounded-xl text-xs font-extrabold text-white"
+                          >
+                            Upgrade / Renew Pro Lab
+                          </button>
+                        </div>
                       </div>
                     </div>
+                  </div>
+                )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
-                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-blue-300">
-                            Lab Logo (Left of Lab Name)
-                          </span>
-                          {labProfile.logo_url && (
-                            <button
-                              type="button"
-                              onClick={() => setLabProfile({ ...labProfile, logo_url: '' })}
-                              className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
-                            >
-                              Delete Logo
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleImageUpload(e, 'logo_url', false)}
-                          className="w-full text-xs text-slate-300"
-                        />
-                        {labProfile.logo_url && (
-                          <img
-                            src={labProfile.logo_url}
-                            alt="Lab Logo Preview"
-                            className="h-14 object-contain rounded p-1"
-                          />
-                        )}
-                      </div>
+                {activeTab === 'settings' && (
+                  <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                      <h2 className="text-base font-bold text-white">
+                        {settingsSubView === 'branding'
+                          ? 'Branding & Signatures'
+                          : 'Laboratory Account Settings'}
+                      </h2>
 
-                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-amber-300">
-                            ISO / Certificate Logo (Front of Lab Name)
-                          </span>
-                          {labProfile.iso_logo_url && (
-                            <button
-                              type="button"
-                              onClick={() => setLabProfile({ ...labProfile, iso_logo_url: '' })}
-                              className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
-                            >
-                              Delete ISO Logo
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleImageUpload(e, 'iso_logo_url', false)}
-                          className="w-full text-xs text-slate-300"
-                        />
-                        {labProfile.iso_logo_url && (
-                          <img
-                            src={labProfile.iso_logo_url}
-                            alt="ISO Logo Preview"
-                            className="h-14 object-contain rounded p-1"
-                          />
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
-                      <div>
-                        <label className="block text-xs font-semibold text-blue-300 mb-1">
-                          Mobile No. (Bottom Letterhead Bar)
-                        </label>
-                        <input
-                          type="text"
-                          value={labProfile.phone || ''}
-                          onChange={(e) => setLabProfile({ ...labProfile, phone: e.target.value })}
-                          placeholder="e.g. 9845980908"
-                          className={INPUT_FIELD_CLASS}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-blue-300 mb-1">
-                          Mon – Sat Opening &amp; Closing Time
-                        </label>
-                        <input
-                          type="text"
-                          value={labProfile.timings_mon_sat || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, timings_mon_sat: e.target.value })
-                          }
-                          placeholder="e.g. 7:30 AM – 8:30 PM"
-                          className={INPUT_FIELD_CLASS}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-blue-300 mb-1">
-                          Sunday Opening &amp; Closing Time
-                        </label>
-                        <input
-                          type="text"
-                          value={labProfile.timings_sunday || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, timings_sunday: e.target.value })
-                          }
-                          placeholder="e.g. 8:00 AM – 1:00 PM"
-                          className={INPUT_FIELD_CLASS}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
-                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-blue-300">Lab Technologist</span>
-                          {labProfile.tech_signature_url && (
-                            <button
-                              type="button"
-                              onClick={() => setLabProfile({ ...labProfile, tech_signature_url: '' })}
-                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                            >
-                              Delete Signature
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Technologist Name & Qualification"
-                          value={labProfile.tech_name || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, tech_name: e.target.value })
-                          }
-                          className={INPUT_FIELD_CLASS}
-                        />
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleImageUpload(e, 'tech_signature_url', true)}
-                          className="text-xs text-slate-300"
-                        />
-                        {labProfile.tech_signature_url && (
-                          <img
-                            src={labProfile.tech_signature_url}
-                            alt="Tech Signature"
-                            className="h-10 object-contain bg-slate-900 rounded p-1"
-                          />
-                        )}
-                      </div>
-
-                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-blue-300">
-                            Consultant Pathologist
-                          </span>
-                          {labProfile.pathologist_signature_url && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setLabProfile({ ...labProfile, pathologist_signature_url: '' })
-                              }
-                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                            >
-                              Delete Signature
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Pathologist Name (e.g. Dr. ... MD Pathology)"
-                          value={labProfile.pathologist_name || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, pathologist_name: e.target.value })
-                          }
-                          className={INPUT_FIELD_CLASS}
-                        />
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleImageUpload(e, 'pathologist_signature_url', true)}
-                          className="text-xs text-slate-300"
-                        />
-                        {labProfile.pathologist_signature_url && (
-                          <img
-                            src={labProfile.pathologist_signature_url}
-                            alt="Pathologist Signature"
-                            className="h-10 object-contain bg-slate-900 rounded p-1"
-                          />
-                        )}
-                      </div>
-
-                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-blue-300">
-                            Microbiologist (Optional)
-                          </span>
-                          {labProfile.microbiologist_signature_url && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setLabProfile({ ...labProfile, microbiologist_signature_url: '' })
-                              }
-                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                            >
-                              Delete Signature
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Microbiologist Name"
-                          value={labProfile.microbiologist_name || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, microbiologist_name: e.target.value })
-                          }
-                          className={INPUT_FIELD_CLASS}
-                        />
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleImageUpload(e, 'microbiologist_signature_url', true)}
-                          className="text-xs text-slate-300"
-                        />
-                        {labProfile.microbiologist_signature_url && (
-                          <img
-                            src={labProfile.microbiologist_signature_url}
-                            alt="Microbiologist Signature"
-                            className="h-10 object-contain bg-slate-900 rounded p-1"
-                          />
-                        )}
-                      </div>
-
-                      <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-blue-300">
-                            Biochemist (Optional)
-                          </span>
-                          {labProfile.biochemist_signature_url && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setLabProfile({ ...labProfile, biochemist_signature_url: '' })
-                              }
-                              className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                            >
-                              Delete Signature
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Biochemist Name"
-                          value={labProfile.biochemist_name || ''}
-                          onChange={(e) =>
-                            setLabProfile({ ...labProfile, biochemist_name: e.target.value })
-                          }
-                          className={INPUT_FIELD_CLASS}
-                        />
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={(e) => handleImageUpload(e, 'biochemist_signature_url', true)}
-                          className="text-xs text-slate-300"
-                        />
-                        {labProfile.biochemist_signature_url && (
-                          <img
-                            src={labProfile.biochemist_signature_url}
-                            alt="Biochemist Signature"
-                            className="h-10 object-contain bg-slate-900 rounded p-1"
-                          />
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex justify-end">
                       <button
-                        type="submit"
-                        style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
-                        className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
+                        type="button"
+                        onClick={handleLogout}
+                        style={RED_BLACK_RADIANT_BTN_STYLE}
+                        className="px-4 py-1.5 rounded-lg text-xs font-bold text-white"
                       >
-                        Save Branding &amp; Signatures
+                        LOGOUT
                       </button>
                     </div>
-                  </form>
+
+                    {settingsSubView === 'profile' ? (
+                      <div className="max-w-2xl space-y-4">
+                        <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-1.5 text-xs">
+                          <div>
+                            <span className="text-slate-400">Lab Name: </span>
+                            <strong className="text-white">
+                              {labProfile.print_lab_name || labProfile.lab_name}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-400">Lab ID (for Python Bridge): </span>
+                            <span className="font-mono text-cyan-300 font-semibold">
+                              {labId || '—'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400">Current Plan: </span>
+                            <strong className="text-emerald-300 uppercase">
+                              {planTier === 'pro' ? 'PRO' : 'SIMPLE'}
+                            </strong>{' '}
+                            <span className="text-slate-300">
+                              (Valid till {subscriptionEndsAt || '—'})
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400">Device Limit: </span>
+                            <strong className="text-sky-300">
+                              {planTier === 'pro'
+                                ? 'Pro Lab (Max 3 Computers & 2 Mobiles)'
+                                : 'Simple Lab (1 Computer & 1 Mobile)'}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-400">Enrollments Used: </span>
+                            <strong className="text-white">{monthlyPatientsCount}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-400">Extra Enrollment Credits: </span>
+                            <strong className="text-amber-300">{remainingExtraCredits}</strong>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('subscription')}
+                            style={BLUE_BLACK_RADIANT_STYLE}
+                            className="w-full py-2.5 rounded-xl text-xs font-extrabold text-white"
+                          >
+                            RENEW PLAN / ADD CREDITS / MACHINE INTERFACE
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('credits')}
+                            style={ORANGE_BLACK_RADIANT_STYLE}
+                            className="w-full py-2.5 rounded-xl text-xs font-extrabold text-white"
+                          >
+                            + BUY EXTRA ENROLLMENT CREDITS (+{platformConfig.credit_pack_entries} for ₹
+                            {platformConfig.credit_pack_price})
+                          </button>
+                        </div>
+
+                        <form
+                          onSubmit={handleChangePassword}
+                          className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-3"
+                        >
+                          <div className="text-xs font-bold text-blue-300">
+                            Change Lab Login Password
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <input
+                              type="password"
+                              value={newPasswordInput}
+                              onChange={(e) => setNewPasswordInput(e.target.value)}
+                              placeholder="New password (min 6 characters)"
+                              className={INPUT_FIELD_CLASS}
+                            />
+                            <input
+                              type="password"
+                              value={confirmPasswordInput}
+                              onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                              placeholder="Confirm new password"
+                              className={INPUT_FIELD_CLASS}
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={passwordSaving}
+                            style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                            className="px-5 py-2 rounded-xl text-xs font-bold text-white disabled:opacity-60"
+                          >
+                            {passwordSaving ? 'Saving...' : 'Save Password'}
+                          </button>
+                        </form>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleSaveLabBrandingSettings} className="space-y-6">
+                        <h2 className="text-lg font-bold text-white border-b border-slate-800 pb-2">
+                          Letterhead Branding, ISO / Certificate Logo, Timings &amp; Signatures
+                        </h2>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div className="space-y-3">
+                            <div>
+                              <label className="block text-xs font-semibold text-blue-300 mb-1">
+                                Lab Name on Letterhead (Big Letters)
+                              </label>
+                              <input
+                                type="text"
+                                value={labProfile.print_lab_name || ''}
+                                onChange={(e) =>
+                                  setLabProfile({ ...labProfile, print_lab_name: e.target.value })
+                                }
+                                className={INPUT_FIELD_CLASS}
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-blue-300 mb-1">
+                                  Lab Name Font Style (Letterhead)
+                                </label>
+                                <select
+                                  value={labProfile.lab_name_font || 'Arial, Helvetica, sans-serif'}
+                                  onChange={(e) =>
+                                    setLabProfile({ ...labProfile, lab_name_font: e.target.value })
+                                  }
+                                  className={INPUT_FIELD_CLASS}
+                                >
+                                  {LAB_NAME_FONT_OPTIONS.map((f) => (
+                                    <option key={f.value} value={f.value}>
+                                      {f.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] font-semibold text-blue-300 mb-1">
+                                  Lab Name Color (Letterhead)
+                                </label>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="color"
+                                    value={labProfile.lab_name_color || '#1e3a8a'}
+                                    onChange={(e) =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        lab_name_color: e.target.value,
+                                      })
+                                    }
+                                    className="h-9 w-12 rounded border border-slate-600 bg-slate-950 cursor-pointer"
+                                  />
+                                  <select
+                                    value={labProfile.lab_name_color || '#1e3a8a'}
+                                    onChange={(e) =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        lab_name_color: e.target.value,
+                                      })
+                                    }
+                                    className={INPUT_FIELD_CLASS}
+                                  >
+                                    {LAB_NAME_COLOR_PRESETS.map((c) => (
+                                      <option key={c.hex} value={c.hex}>
+                                        {c.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="rounded-xl bg-white p-3 border border-slate-300">
+                              <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">
+                                Letterhead Lab Name Live Preview:
+                              </div>
+                              <div
+                                style={{
+                                  fontFamily:
+                                    labProfile.lab_name_font || 'Arial, Helvetica, sans-serif',
+                                  color: labProfile.lab_name_color || '#1e3a8a',
+                                }}
+                                className="text-lg font-black tracking-wide uppercase"
+                              >
+                                {labProfile.print_lab_name || labProfile.lab_name}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold text-blue-300 mb-1">
+                              Lab Address (Shown Under Lab Name)
+                            </label>
+                            <input
+                              type="text"
+                              value={labProfile.address || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, address: e.target.value })
+                              }
+                              className={INPUT_FIELD_CLASS}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+                          <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-blue-300">
+                                Lab Logo (Left of Lab Name)
+                              </span>
+                              {labProfile.logo_url && (
+                                <button
+                                  type="button"
+                                  onClick={() => setLabProfile({ ...labProfile, logo_url: '' })}
+                                  className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
+                                >
+                                  Delete Logo
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) => handleImageUpload(e, 'logo_url', false)}
+                              className="w-full text-xs text-slate-300"
+                            />
+                            {labProfile.logo_url && (
+                              <img
+                                src={labProfile.logo_url}
+                                alt="Lab Logo Preview"
+                                className="h-14 object-contain rounded p-1"
+                              />
+                            )}
+                          </div>
+
+                          <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-amber-300">
+                                ISO / Certificate Logo (Front of Lab Name)
+                              </span>
+                              {labProfile.iso_logo_url && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLabProfile({ ...labProfile, iso_logo_url: '' })
+                                  }
+                                  className="px-2.5 py-1 rounded bg-red-950 border border-red-500/70 text-xs font-bold text-red-200 hover:bg-red-900"
+                                >
+                                  Delete ISO Logo
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) => handleImageUpload(e, 'iso_logo_url', false)}
+                              className="w-full text-xs text-slate-300"
+                            />
+                            {labProfile.iso_logo_url && (
+                              <img
+                                src={labProfile.iso_logo_url}
+                                alt="ISO Logo Preview"
+                                className="h-14 object-contain rounded p-1"
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
+                          <div>
+                            <label className="block text-xs font-semibold text-blue-300 mb-1">
+                              Mobile No. (Bottom Letterhead Bar)
+                            </label>
+                            <input
+                              type="text"
+                              value={labProfile.phone || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, phone: e.target.value })
+                              }
+                              placeholder="e.g. 9845980908"
+                              className={INPUT_FIELD_CLASS}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-blue-300 mb-1">
+                              Mon – Sat Opening &amp; Closing Time
+                            </label>
+                            <input
+                              type="text"
+                              value={labProfile.timings_mon_sat || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, timings_mon_sat: e.target.value })
+                              }
+                              placeholder="e.g. 7:30 AM – 8:30 PM"
+                              className={INPUT_FIELD_CLASS}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-blue-300 mb-1">
+                              Sunday Opening &amp; Closing Time
+                            </label>
+                            <input
+                              type="text"
+                              value={labProfile.timings_sunday || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, timings_sunday: e.target.value })
+                              }
+                              placeholder="e.g. 8:00 AM – 1:00 PM"
+                              className={INPUT_FIELD_CLASS}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+                          <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-blue-300">
+                                Lab Technologist
+                              </span>
+                              {labProfile.tech_signature_url && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLabProfile({ ...labProfile, tech_signature_url: '' })
+                                  }
+                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                >
+                                  Delete Signature
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              placeholder="Technologist Name & Qualification"
+                              value={labProfile.tech_name || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, tech_name: e.target.value })
+                              }
+                              className={INPUT_FIELD_CLASS}
+                            />
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) => handleImageUpload(e, 'tech_signature_url', true)}
+                              className="text-xs text-slate-300"
+                            />
+                            {labProfile.tech_signature_url && (
+                              <img
+                                src={labProfile.tech_signature_url}
+                                alt="Tech Signature"
+                                className="h-10 object-contain bg-slate-900 rounded p-1"
+                              />
+                            )}
+                          </div>
+
+                          <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-blue-300">
+                                Consultant Pathologist
+                              </span>
+                              {labProfile.pathologist_signature_url && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLabProfile({ ...labProfile, pathologist_signature_url: '' })
+                                  }
+                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                >
+                                  Delete Signature
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              placeholder="Pathologist Name (e.g. Dr. ... MD Pathology)"
+                              value={labProfile.pathologist_name || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, pathologist_name: e.target.value })
+                              }
+                              className={INPUT_FIELD_CLASS}
+                            />
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) =>
+                                handleImageUpload(e, 'pathologist_signature_url', true)
+                              }
+                              className="text-xs text-slate-300"
+                            />
+                            {labProfile.pathologist_signature_url && (
+                              <img
+                                src={labProfile.pathologist_signature_url}
+                                alt="Pathologist Signature"
+                                className="h-10 object-contain bg-slate-900 rounded p-1"
+                              />
+                            )}
+                          </div>
+
+                          <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-blue-300">
+                                Microbiologist (Optional)
+                              </span>
+                              {labProfile.microbiologist_signature_url && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLabProfile({
+                                      ...labProfile,
+                                      microbiologist_signature_url: '',
+                                    })
+                                  }
+                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                >
+                                  Delete Signature
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              placeholder="Microbiologist Name"
+                              value={labProfile.microbiologist_name || ''}
+                              onChange={(e) =>
+                                setLabProfile({
+                                  ...labProfile,
+                                  microbiologist_name: e.target.value,
+                                })
+                              }
+                              className={INPUT_FIELD_CLASS}
+                            />
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) =>
+                                handleImageUpload(e, 'microbiologist_signature_url', true)
+                              }
+                              className="text-xs text-slate-300"
+                            />
+                            {labProfile.microbiologist_signature_url && (
+                              <img
+                                src={labProfile.microbiologist_signature_url}
+                                alt="Microbiologist Signature"
+                                className="h-10 object-contain bg-slate-900 rounded p-1"
+                              />
+                            )}
+                          </div>
+
+                          <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-blue-300">
+                                Biochemist (Optional)
+                              </span>
+                              {labProfile.biochemist_signature_url && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLabProfile({ ...labProfile, biochemist_signature_url: '' })
+                                  }
+                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                >
+                                  Delete Signature
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              placeholder="Biochemist Name"
+                              value={labProfile.biochemist_name || ''}
+                              onChange={(e) =>
+                                setLabProfile({ ...labProfile, biochemist_name: e.target.value })
+                              }
+                              className={INPUT_FIELD_CLASS}
+                            />
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) =>
+                                handleImageUpload(e, 'biochemist_signature_url', true)
+                              }
+                              className="text-xs text-slate-300"
+                            />
+                            {labProfile.biochemist_signature_url && (
+                              <img
+                                src={labProfile.biochemist_signature_url}
+                                alt="Biochemist Signature"
+                                className="h-10 object-contain bg-slate-900 rounded p-1"
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                            className="px-6 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
+                          >
+                            Save Branding &amp; Signatures
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
                 )}
               </>
             )}
-          </>
+          </main>
+        )}
+
+        {showDevicesModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+            <div className="bg-slate-900 border border-blue-600/70 rounded-2xl p-5 max-w-md w-full space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <h3 className="text-base font-bold text-white">Connected Devices (1)</h3>
+                <button
+                  type="button"
+                  onClick={() => setShowDevicesModal(false)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 text-xs font-bold text-slate-200"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="space-y-2 text-xs">
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex items-center justify-between">
+                  <div>
+                    <div className="font-bold text-white">Current Browser / Device</div>
+                    <div className="text-slate-400">Active session • {labUsername || 'Lab User'}</div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[10px] font-bold">
+                    Online
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Plan Limit:{' '}
+                  <strong className="text-sky-300">
+                    {planTier === 'pro'
+                      ? 'Max 3 Computers & 2 Mobiles'
+                      : 'Max 1 Computer & 1 Mobile'}
+                  </strong>
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showMachineModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
+            <div className="bg-slate-900 border border-emerald-500/60 rounded-2xl p-5 max-w-4xl w-full space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <h3 className="text-base font-bold text-white">Machine Interface</h3>
+                <button
+                  type="button"
+                  onClick={() => setShowMachineModal(false)}
+                  className="px-3 py-1 rounded-lg bg-slate-800 text-xs font-bold text-slate-200 hover:bg-slate-700"
+                >
+                  ✕ Close
+                </button>
+              </div>
+              <LabSaasControls
+                onAnalyzerReadings={applyAnalyzerReadingsMap}
+                planTier={planTier}
+              />
+            </div>
+          </div>
         )}
 
         {showBillCalcModal && (
@@ -4974,7 +5788,7 @@ export default function ClientLabPortal() {
                   </h3>
                   <p className="text-xs text-slate-400">
                     Age/Gender: {activeResultPatient.age} {activeResultPatient.age_unit} /{' '}
-                    {activeResultPatient.gender} • Auto-flags H / L / Critical / Positive
+                    {activeResultPatient.gender} • Auto-flags H / L / Titre / Positive
                   </p>
                 </div>
                 <button
@@ -5018,7 +5832,7 @@ export default function ClientLabPortal() {
                     <div className="font-bold text-sm text-blue-300">{test.name}</div>
                     {test.parameters.map((param) => {
                       const currentVal = draftResults[param.id] ?? '';
-                      const flag = evaluateParameterFlag(
+                      const flag = evaluateSmartFlag(
                         currentVal,
                         param,
                         activeResultPatient.gender,
@@ -5065,7 +5879,9 @@ export default function ClientLabPortal() {
                           <div className="sm:col-span-2 text-xs font-black">
                             {isAbnormal && (
                               <span className="px-2 py-0.5 rounded bg-red-950 border border-red-500 text-red-200 font-black">
-                                {flag === 'POS' || flag === 'CRIT_H'
+                                {flag === 'POS'
+                                  ? 'POS'
+                                  : flag === 'CRIT_H'
                                   ? 'H'
                                   : flag === 'CRIT_L'
                                   ? 'L'
@@ -5578,7 +6394,7 @@ export default function ClientLabPortal() {
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
             <form
               onSubmit={handleSubmitUtrRecharge}
-              className="bg-slate-900 border border-blue-700 rounded-2xl p-6 max-w-lg w-full space-y-4 shadow-2xl"
+              className="bg-slate-900 border border-blue-700 rounded-2xl p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto space-y-4 shadow-2xl"
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                 <h3 className="text-lg font-bold text-white">
@@ -5616,7 +6432,7 @@ export default function ClientLabPortal() {
                   }
                   className="p-2 rounded-xl text-xs font-extrabold text-white"
                 >
-                  Simple ({baseMonthlyAllowance}/mo)
+                  Simple ({simplePlanLimit}/mo)
                 </button>
                 <button
                   type="button"

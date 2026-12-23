@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { evaluateParameterFlag, TestParameter } from '@/lib/testCatalog';
 import {
   generateA4Report,
   LabBrandingConfig,
@@ -27,6 +28,46 @@ function getB2BSupabase(): SupabaseClient {
   return cachedB2BSupabase;
 }
 
+function tenantKey(base: string, idOrUser?: string | null): string {
+  const safe = String(idOrUser || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_');
+  return safe ? `${base}__${safe}` : base;
+}
+
+function evaluateB2BFlag(
+  rawValue: string,
+  param: TestParameter,
+  gender?: string,
+  age?: number
+): string {
+  const val = String(rawValue || '').trim();
+  if (!val) return 'N';
+  const lower = val.toLowerCase();
+
+  if (
+    /^(positive|pos|\+ve|reactive|detected|present|weakly positive|weak pos|equivocal|trace|[1-4]\+)$/i.test(
+      lower
+    )
+  ) {
+    return 'POS';
+  }
+  if (/^(negative|neg|-ve|non-?reactive|not detected|absent|nil|normal)$/i.test(lower)) {
+    return 'N';
+  }
+
+  const titreMatch = lower.match(/^1\s*[:/]\s*(\d+)$/);
+  if (titreMatch) {
+    const denom = Number(titreMatch[1]);
+    const refCutoffMatch = String(param.referenceText || '').toLowerCase().match(/1\s*[:/]\s*(\d+)/);
+    const cutoff = refCutoffMatch ? Number(refCutoffMatch[1]) : 80;
+    return denom >= cutoff ? 'POS' : 'N';
+  }
+
+  return evaluateParameterFlag(val, param, gender, age);
+}
+
 export interface B2BPartner {
   id: string;
   lab_id?: string | null;
@@ -43,11 +84,59 @@ export interface B2BPartner {
   created_at?: string;
 }
 
+type B2BPortalTab = 'orders' | 'reports';
+
+const BLUE_BLACK_RADIANT_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #050811 0%, #0f172a 45%, #1d4ed8 100%)',
+  boxShadow: '0 0 12px rgba(29, 78, 216, 0.42)',
+  border: '1px solid rgba(96, 165, 250, 0.45)',
+};
+
+const BLUE_BLACK_RADIANT_ACTIVE_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #090d16 0%, #172554 45%, #2563eb 100%)',
+  boxShadow: '0 0 18px rgba(37, 99, 235, 0.78), 0 0 6px rgba(147, 197, 253, 0.55)',
+  border: '1.5px solid #93c5fd',
+};
+
+const RED_BLACK_RADIANT_BTN_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #090608 0%, #7f1d1d 52%, #dc2626 100%)',
+  boxShadow: '0 0 14px rgba(220, 38, 38, 0.55)',
+  border: '1px solid rgba(248, 113, 113, 0.7)',
+};
+
+const ROYAL_BLUE_YELLOW_BTN_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #1e3a8a 0%, #2563eb 58%, #eab308 120%)',
+  boxShadow: '0 0 12px rgba(37, 99, 235, 0.4), 0 0 6px rgba(234, 179, 8, 0.25)',
+  border: '1px solid rgba(253, 224, 71, 0.6)',
+};
+
 function formatOtpBanner(infoText: string, code: string): string {
   if (process.env.NODE_ENV === 'development') {
     return `${infoText} (Dev OTP: ${code})`;
   }
   return infoText;
+}
+
+function getOrderStatusBadge(pt: PatientLabRecord): {
+  label: string;
+  className: string;
+} {
+  if (pt.results_entered || pt.sample_status === 'Report Ready') {
+    return {
+      label: 'Report dispatched',
+      className: 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200',
+    };
+  }
+  if (pt.sample_status === 'In Processing') {
+    return {
+      label: 'Printed',
+      className: 'bg-blue-950/80 border-blue-500/60 text-blue-200',
+    };
+  }
+  return {
+    label: 'Prescribed',
+    className: 'bg-amber-950/80 border-amber-500/60 text-amber-200',
+  };
 }
 
 export default function B2BPartnerManagementPage() {
@@ -60,10 +149,32 @@ export default function B2BPartnerManagementPage() {
   const [loggedInB2BPartner, setLoggedInB2BPartner] = useState<B2BPartner | null>(null);
   const [pendingDeletePartner, setPendingDeletePartner] = useState<B2BPartner | null>(null);
 
+  const [portalTab, setPortalTab] = useState<B2BPortalTab>('orders');
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [showProfilePanel, setShowProfilePanel] = useState(false);
+  const [detailPatient, setDetailPatient] = useState<PatientLabRecord | null>(null);
+  const [openPrintMenuId, setOpenPrintMenuId] = useState<string | null>(null);
+  const [selectedReportIds, setSelectedReportIds] = useState<string[]>([]);
+
+  const [portalSearchInputs, setPortalSearchInputs] = useState({
+    patientName: '',
+    patientNo: '',
+    ipOpNo: '',
+    mobileNo: '',
+    labOrTest: '',
+  });
+  const [appliedPortalSearch, setAppliedPortalSearch] = useState({
+    patientName: '',
+    patientNo: '',
+    ipOpNo: '',
+    mobileNo: '',
+    labOrTest: '',
+  });
+
   const [labBranding, setLabBranding] = useState<LabBrandingConfig>({
-    lab_name: 'DRN DIAGNOSTIC LABORATORY',
-    print_lab_name: 'DRN DIAGNOSTIC LABORATORY',
-    address: 'JTS Complex, MM Hills Main Road, Cowdalli - 571320',
+    lab_name: '',
+    print_lab_name: '',
+    address: '',
     phone: '',
     email: '',
     logo_url: '',
@@ -80,7 +191,6 @@ export default function B2BPartnerManagementPage() {
   const [b2bPayAmount, setB2bPayAmount] = useState('');
   const [b2bPayMessage, setB2bPayMessage] = useState<string | null>(null);
 
-  // B2B Portal Change Password via Registered Mobile / Gmail OTP
   const [b2bChgChannel, setB2bChgChannel] = useState<'mobile' | 'email'>('mobile');
   const [b2bChgOtpSent, setB2bChgOtpSent] = useState(false);
   const [b2bChgOtpInput, setB2bChgOtpInput] = useState('');
@@ -93,7 +203,6 @@ export default function B2BPartnerManagementPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // New B2B Partner Registration Form (includes Username & Password)
   const [partnerName, setPartnerName] = useState('');
   const [contactPerson, setContactPerson] = useState('');
   const [phone, setPhone] = useState('');
@@ -104,7 +213,6 @@ export default function B2BPartnerManagementPage() {
   const [b2bPassword, setB2bPassword] = useState('');
   const [discountPercent, setDiscountPercent] = useState('15');
 
-  // B2B Partner Login Form State + Forgot Password OTP
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
@@ -118,28 +226,52 @@ export default function B2BPartnerManagementPage() {
   const [b2bResetPassword, setB2bResetPassword] = useState('');
   const [b2bForgotMsg, setB2bForgotMsg] = useState('');
 
-  // Settle Balance Modal State
   const [settlingPartner, setSettlingPartner] = useState<B2BPartner | null>(null);
   const [settleAmount, setSettleAmount] = useState('');
 
-  function refreshLocalSnapshots() {
-    if (typeof window === 'undefined') return;
+  function resolveScopeId(explicitLabId?: string | null): string | null {
+    if (explicitLabId) return String(explicitLabId);
+    if (labId) return String(labId);
+    if (typeof window === 'undefined') return null;
     try {
-      const cached = localStorage.getItem('drn_b2b_partners');
-      if (cached) {
-        setPartners(JSON.parse(cached));
-      }
-      const rawPatients = localStorage.getItem('drn_lab_patients_v1');
-      if (rawPatients) {
-        setAllPatientsSnapshot(JSON.parse(rawPatients));
-      }
-      const cachedBranding = localStorage.getItem('drn_lab_branding_v1');
-      if (cachedBranding) {
-        const parsedBranding = JSON.parse(cachedBranding);
-        setLabBranding((prev) => ({ ...prev, ...parsedBranding }));
-      }
+      const activeLocalLab = JSON.parse(localStorage.getItem('drn_active_lab') || 'null');
+      if (activeLocalLab?.id) return String(activeLocalLab.id);
+      if (activeLocalLab?.username) return String(activeLocalLab.username).toLowerCase();
+      const activePartner = JSON.parse(sessionStorage.getItem('drn_active_b2b_partner') || 'null');
+      if (activePartner?.lab_id) return String(activePartner.lab_id);
     } catch {
-      // Ignore parse errors
+      // Ignore
+    }
+    return null;
+  }
+
+  function readScopedJson<T>(baseKey: string, scope: string | null): T | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const scoped = scope ? localStorage.getItem(tenantKey(baseKey, scope)) : null;
+      if (scoped) return JSON.parse(scoped) as T;
+      const legacy = localStorage.getItem(baseKey);
+      return legacy ? (JSON.parse(legacy) as T) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function refreshLocalSnapshots(explicitLabId?: string | null) {
+    if (typeof window === 'undefined') return;
+    const scope = resolveScopeId(explicitLabId);
+    const cachedPartners = readScopedJson<B2BPartner[]>('drn_b2b_partners', scope);
+    if (cachedPartners) setPartners(cachedPartners);
+
+    const rawPatients = readScopedJson<PatientLabRecord[]>('drn_lab_patients_v1', scope);
+    if (rawPatients) setAllPatientsSnapshot(rawPatients);
+
+    const cachedBranding = readScopedJson<Partial<LabBrandingConfig>>(
+      'drn_lab_branding_v1',
+      scope
+    );
+    if (cachedBranding) {
+      setLabBranding((prev) => ({ ...prev, ...cachedBranding }));
     }
   }
 
@@ -153,6 +285,7 @@ export default function B2BPartnerManagementPage() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const supabase = getB2BSupabase();
+    const scope = resolveScopeId(labId);
 
     const channel = supabase
       .channel(`b2b-portal-live-${labId || 'global'}`)
@@ -179,7 +312,7 @@ export default function B2BPartnerManagementPage() {
               const without = prev.filter((p) => p.id !== incoming.id);
               next = [mergedRow, ...without];
             }
-            localStorage.setItem('drn_b2b_partners', JSON.stringify(next));
+            localStorage.setItem(tenantKey('drn_b2b_partners', scope), JSON.stringify(next));
             return next;
           });
         }
@@ -195,7 +328,7 @@ export default function B2BPartnerManagementPage() {
           setAllPatientsSnapshot((prev) => {
             let next: PatientLabRecord[];
             if (payload.eventType === 'DELETE') {
-              next = prev.filter((p) => String(p.id) !== String(payload.old?.id || ''));
+              next = prev.filter((p) => p.id !== String(payload.old?.id || ''));
             } else if (row?.payload && typeof row.payload === 'object') {
               const incoming: PatientLabRecord = {
                 ...(row.payload as PatientLabRecord),
@@ -212,7 +345,7 @@ export default function B2BPartnerManagementPage() {
             } else {
               return prev;
             }
-            localStorage.setItem('drn_lab_patients_v1', JSON.stringify(next));
+            localStorage.setItem(tenantKey('drn_lab_patients_v1', scope), JSON.stringify(next));
             return next;
           });
         }
@@ -224,20 +357,16 @@ export default function B2BPartnerManagementPage() {
     };
   }, [labId]);
 
-  function loadCachedPartners(): B2BPartner[] {
-    if (typeof window === 'undefined') return [];
-    try {
-      const cached = localStorage.getItem('drn_b2b_partners');
-      return cached ? JSON.parse(cached) : [];
-    } catch {
-      return [];
-    }
+  function loadCachedPartners(explicitLabId?: string | null): B2BPartner[] {
+    const scope = resolveScopeId(explicitLabId);
+    return readScopedJson<B2BPartner[]>('drn_b2b_partners', scope) || [];
   }
 
-  async function savePartnersCache(list: B2BPartner[]) {
+  async function savePartnersCache(list: B2BPartner[], explicitLabId?: string | null) {
     setPartners(list);
+    const scope = resolveScopeId(explicitLabId);
     if (typeof window !== 'undefined') {
-      localStorage.setItem('drn_b2b_partners', JSON.stringify(list));
+      localStorage.setItem(tenantKey('drn_b2b_partners', scope), JSON.stringify(list));
     }
 
     if (loggedInB2BPartner) {
@@ -259,18 +388,16 @@ export default function B2BPartnerManagementPage() {
     setLoading(true);
     const supabase = getB2BSupabase();
     try {
-      refreshLocalSnapshots();
-      const cachedList = loadCachedPartners();
-      if (cachedList.length > 0) setPartners(cachedList);
-
       let activeSession: B2BPartner | null = null;
       let cameFromLab = false;
+      let userId: string | null = null;
 
       if (typeof window !== 'undefined') {
         const savedSession = sessionStorage.getItem('drn_active_b2b_partner');
         if (savedSession) {
           activeSession = JSON.parse(savedSession);
           setLoggedInB2BPartner(activeSession);
+          if (activeSession?.lab_id) userId = String(activeSession.lab_id);
         }
 
         const ref = document.referrer || '';
@@ -278,9 +405,7 @@ export default function B2BPartnerManagementPage() {
         const isExplicitPartnerLogin = params.get('mode') === 'partner';
         const hasLabFlag =
           params.get('from') === 'lab' ||
-          sessionStorage.getItem('drn_lab_session_active') === '1' ||
-          localStorage.getItem('drn_lab_branding_v1') !== null ||
-          localStorage.getItem('drn_lab_patients_v1') !== null;
+          sessionStorage.getItem('drn_lab_session_active') === '1';
 
         if (!activeSession && !isExplicitPartnerLogin && (ref.includes('/lab') || hasLabFlag)) {
           cameFromLab = true;
@@ -288,12 +413,11 @@ export default function B2BPartnerManagementPage() {
         }
       }
 
-      let userId: string | null = null;
       try {
         const { data: authData } = await supabase.auth.getUser();
-        userId = authData?.user?.id || null;
+        if (authData?.user?.id) userId = authData.user.id;
       } catch {
-        userId = null;
+        // Ignore
       }
 
       if (!userId && typeof window !== 'undefined') {
@@ -307,6 +431,10 @@ export default function B2BPartnerManagementPage() {
 
       setLabId(userId);
       setIsLabAuthenticated(Boolean(userId) || cameFromLab);
+
+      refreshLocalSnapshots(userId);
+      const cachedList = loadCachedPartners(userId);
+      if (cachedList.length > 0) setPartners(cachedList);
 
       if (userId && !String(userId).startsWith('LAB-')) {
         const { data: labsTableData } = await supabase
@@ -367,7 +495,7 @@ export default function B2BPartnerManagementPage() {
             b2b_password: dbRow.b2b_password || localMatch?.b2b_password || '',
           };
         });
-        await savePartnersCache(merged);
+        await savePartnersCache(merged, userId);
 
         if (activeSession) {
           const syncedSession = merged.find(
@@ -411,9 +539,10 @@ export default function B2BPartnerManagementPage() {
     setSaving(true);
     setStatusMsg(null);
     const supabase = getB2BSupabase();
+    const effectiveLabId = resolveScopeId(labId);
 
     const basePayload: Omit<B2BPartner, 'id'> = {
-      lab_id: labId,
+      lab_id: effectiveLabId,
       partner_name: partnerName.trim(),
       contact_person: contactPerson.trim(),
       phone: phone.trim(),
@@ -429,7 +558,7 @@ export default function B2BPartnerManagementPage() {
 
     try {
       const dbInsertPayload: Record<string, any> = {
-        lab_id: labId && !String(labId).startsWith('LAB-') ? labId : null,
+        lab_id: effectiveLabId && !String(effectiveLabId).startsWith('LAB-') ? effectiveLabId : null,
         partner_name: basePayload.partner_name,
         contact_person: basePayload.contact_person,
         phone: basePayload.phone,
@@ -454,19 +583,14 @@ export default function B2BPartnerManagementPage() {
       };
 
       const updated = [createdRecord, ...partners];
-      await savePartnersCache(updated);
+      await savePartnersCache(updated, effectiveLabId);
 
-      if (error) {
-        setStatusMsg({
-          type: 'ok',
-          text: `B2B Partner "${basePayload.partner_name}" saved with login credentials!`,
-        });
-      } else {
-        setStatusMsg({
-          type: 'ok',
-          text: `B2B Partner "${basePayload.partner_name}" registered successfully! Username: ${cleanUsername}`,
-        });
-      }
+      setStatusMsg({
+        type: 'ok',
+        text: error
+          ? `B2B Partner "${basePayload.partner_name}" saved with login credentials!`
+          : `B2B Partner "${basePayload.partner_name}" registered successfully! Username: ${cleanUsername}`,
+      });
 
       setPartnerName('');
       setContactPerson('');
@@ -483,7 +607,7 @@ export default function B2BPartnerManagementPage() {
         ...basePayload,
       };
       const updated = [fallbackItem, ...partners];
-      await savePartnersCache(updated);
+      await savePartnersCache(updated, effectiveLabId);
       setStatusMsg({
         type: 'ok',
         text: `B2B Partner "${basePayload.partner_name}" saved (${err?.message || 'local sync'}).`,
@@ -594,7 +718,7 @@ export default function B2BPartnerManagementPage() {
     const updated = baseList.map((item) =>
       item.id === b2bForgotTarget.id ? { ...item, b2b_password: nextPass } : item
     );
-    await savePartnersCache(updated);
+    await savePartnersCache(updated, b2bForgotTarget.lab_id);
     if (!b2bForgotTarget.id.startsWith('local-')) {
       try {
         await supabase
@@ -663,7 +787,7 @@ export default function B2BPartnerManagementPage() {
     const updatedList = baseList.map((item) =>
       item.id === loggedInB2BPartner.id ? { ...item, b2b_password: nextPass } : item
     );
-    await savePartnersCache(updatedList);
+    await savePartnersCache(updatedList, loggedInB2BPartner.lab_id);
     if (!loggedInB2BPartner.id.startsWith('local-')) {
       try {
         await supabase
@@ -687,18 +811,27 @@ export default function B2BPartnerManagementPage() {
     setIsLabAuthenticated(false);
     setLoggedInB2BPartner(null);
     if (typeof window !== 'undefined') {
+      localStorage.removeItem('drn_active_lab');
       sessionStorage.removeItem('drn_active_b2b_partner');
       sessionStorage.removeItem('drn_lab_session_active');
+      document.cookie = 'drn_role=; path=/; max-age=0';
     }
-    router.push('/');
+    router.replace('/');
   }
 
   function handleB2BLogoutToPartnerLogin() {
+    setUserMenuOpen(false);
+    setShowProfilePanel(false);
     setLoggedInB2BPartner(null);
+    setLoginUsername('');
+    setLoginPassword('');
+    setLoginError('');
     setB2bPayMessage(null);
     if (typeof window !== 'undefined') {
       sessionStorage.removeItem('drn_active_b2b_partner');
+      sessionStorage.removeItem('drn_lab_session_active');
     }
+    router.replace('/');
   }
 
   async function handleB2BPartnerPayDue(e: React.FormEvent) {
@@ -737,7 +870,7 @@ export default function B2BPartnerManagementPage() {
         ? { ...item, balance_due: nextDue }
         : item
     );
-    await savePartnersCache(updatedList);
+    await savePartnersCache(updatedList, loggedInB2BPartner.lab_id);
     setB2bPayAmount(nextDue > 0 ? String(nextDue) : '');
     setB2bPayMessage(
       `Recorded ₹${payVal.toFixed(2)} payment. Updated Balance Due: ₹${nextDue.toFixed(2)}`
@@ -769,7 +902,7 @@ export default function B2BPartnerManagementPage() {
       const updatedList = partners.map((p) =>
         p.id === settlingPartner.id ? { ...p, balance_due: updatedBalance } : p
       );
-      await savePartnersCache(updatedList);
+      await savePartnersCache(updatedList, settlingPartner.lab_id);
 
       setStatusMsg({
         type: 'ok',
@@ -795,7 +928,7 @@ export default function B2BPartnerManagementPage() {
         await supabase.from('b2b_partners').delete().eq('id', partner.id);
       }
       const updated = partners.filter((p) => p.id !== partner.id);
-      await savePartnersCache(updated);
+      await savePartnersCache(updated, partner.lab_id);
       setStatusMsg({ type: 'ok', text: `Removed ${partner.partner_name}.` });
     } catch (err: any) {
       setStatusMsg({ type: 'err', text: err.message || 'Could not remove partner' });
@@ -817,14 +950,44 @@ export default function B2BPartnerManagementPage() {
 
   const partnerPatients: PatientLabRecord[] = useMemo(() => {
     if (!loggedInB2BPartner) return [];
-    return allPatientsSnapshot.filter(
+    const base = allPatientsSnapshot.filter(
       (pt) =>
         !pt.is_cancelled &&
         (pt.b2b_partner_id === loggedInB2BPartner.id ||
           (pt.b2b_partner_name || '').toLowerCase() ===
             loggedInB2BPartner.partner_name.toLowerCase())
     );
-  }, [loggedInB2BPartner, allPatientsSnapshot]);
+
+    const fName = appliedPortalSearch.patientName.trim().toLowerCase();
+    const fPatNo = appliedPortalSearch.patientNo.trim().toLowerCase();
+    const fIpOp = appliedPortalSearch.ipOpNo.trim().toLowerCase();
+    const fMobile = appliedPortalSearch.mobileNo.trim().toLowerCase();
+    const fLabTest = appliedPortalSearch.labOrTest.trim().toLowerCase();
+
+    return base.filter((pt) => {
+      const fullName = `${pt.title || ''} ${pt.patient_name || ''}`.toLowerCase();
+      if (fName && !fullName.includes(fName)) return false;
+      if (fPatNo && !(pt.reg_no || '').toLowerCase().includes(fPatNo)) return false;
+      if (
+        fIpOp &&
+        !(pt.patient_type || '').toLowerCase().includes(fIpOp) &&
+        !(pt.reg_no || '').toLowerCase().includes(fIpOp)
+      ) {
+        return false;
+      }
+      if (fMobile && !(pt.phone || '').toLowerCase().includes(fMobile)) return false;
+      if (fLabTest) {
+        const testNames = (pt.tests || [])
+          .map((t) => `${t.name} ${t.code}`)
+          .join(' ')
+          .toLowerCase();
+        const matchesLabOrTest =
+          (pt.reg_no || '').toLowerCase().includes(fLabTest) || testNames.includes(fLabTest);
+        if (!matchesLabOrTest) return false;
+      }
+      return true;
+    });
+  }, [loggedInB2BPartner, allPatientsSnapshot, appliedPortalSearch]);
 
   const livePartnerDue = useMemo(() => {
     if (!loggedInB2BPartner) return 0;
@@ -836,232 +999,720 @@ export default function B2BPartnerManagementPage() {
     return Number((latestFromList ?? loggedInB2BPartner).balance_due || 0);
   }, [loggedInB2BPartner, partners]);
 
+  function handleApplyPortalSearch(e: React.FormEvent) {
+    e.preventDefault();
+    setAppliedPortalSearch({ ...portalSearchInputs });
+  }
+
+  function handleResetPortalSearch() {
+    const empty = {
+      patientName: '',
+      patientNo: '',
+      ipOpNo: '',
+      mobileNo: '',
+      labOrTest: '',
+    };
+    setPortalSearchInputs(empty);
+    setAppliedPortalSearch(empty);
+  }
+
+  function toggleReportSelection(id: string) {
+    setSelectedReportIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  function toggleSelectAllReports() {
+    if (selectedReportIds.length === partnerPatients.length) {
+      setSelectedReportIds([]);
+    } else {
+      setSelectedReportIds(partnerPatients.map((pt) => pt.id));
+    }
+  }
+
+  function handlePrintSelectedReports(withLetterhead: boolean) {
+    const chosen = partnerPatients.filter((pt) => selectedReportIds.includes(pt.id));
+    for (const pt of chosen) {
+      generateA4Report(pt, labBranding, { withLetterhead });
+    }
+  }
+
   if (loggedInB2BPartner) {
+    const displayUser =
+      loggedInB2BPartner.contact_person ||
+      loggedInB2BPartner.b2b_username ||
+      loggedInB2BPartner.partner_name;
+
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-8">
-        <div className="max-w-6xl mx-auto space-y-6">
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-slate-900/95 border border-blue-800/60 rounded-2xl p-5 shadow-xl">
-            <div>
-              <span className="text-xs uppercase tracking-wider font-bold text-emerald-400">
-                B2B Partner Portal
-              </span>
-              <h1 className="text-2xl font-bold text-white mt-0.5">
-                {loggedInB2BPartner.partner_name}
-              </h1>
-              <p className="text-xs text-slate-400 mt-1">
-                Contact: {loggedInB2BPartner.contact_person || '—'} • Phone:{' '}
-                {loggedInB2BPartner.phone || '—'} • Discount: {loggedInB2BPartner.discount_percent}%
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="bg-slate-950 border border-slate-800 rounded-xl px-4 py-2 text-right">
-                <div className="text-[11px] text-slate-400 uppercase">Balance Due</div>
-                <div className="text-lg font-bold text-amber-400">
-                  ₹{livePartnerDue.toFixed(2)}
+      <div className="min-h-screen bg-slate-950 text-slate-100">
+        <header className="sticky top-0 z-30 bg-slate-900/95 border-b border-slate-800 backdrop-blur">
+          <div className="max-w-7xl mx-auto px-4 md:px-6 h-14 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {labBranding.logo_url && (
+                <img
+                  src={labBranding.logo_url}
+                  alt="Lab Logo"
+                  className="h-7 w-7 rounded object-contain bg-slate-950 p-0.5 shrink-0"
+                />
+              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-bold text-white truncate">
+                    {loggedInB2BPartner.partner_name}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-950/90 border border-cyan-400/70 text-cyan-300 whitespace-nowrap">
+                    DRN LAB LIMS
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400 truncate">
+                  {labBranding.print_lab_name || labBranding.lab_name || 'Diagnostic Lab'}
                 </div>
               </div>
+            </div>
+
+            <nav className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleB2BLogoutToPartnerLogin}
-                className="btn-radiant-danger px-4 py-2.5 rounded-xl text-xs font-bold text-white"
+                onClick={() => setPortalTab('orders')}
+                style={
+                  portalTab === 'orders'
+                    ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                    : BLUE_BLACK_RADIANT_STYLE
+                }
+                className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold text-white transition-transform hover:scale-[1.02]"
               >
-                Logout (B2B)
-              </button>
-            </div>
-          </div>
-
-          <div className="bg-slate-900/90 border border-amber-700/50 rounded-2xl p-5 space-y-3 shadow-xl">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-bold text-white">
-                  B2B Bill Due &amp; Payment Settlement
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Synced automatically with due amounts entered by the main lab.
-                </p>
-              </div>
-              <form onSubmit={handleB2BPartnerPayDue} className="flex flex-wrap items-center gap-2">
-                <input
-                  type="number"
-                  step="0.01"
-                  value={b2bPayAmount}
-                  onChange={(e) => setB2bPayAmount(e.target.value)}
-                  placeholder="Enter Pay Amount (₹)"
-                  className="w-40 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white"
-                />
-                <button
-                  type="submit"
-                  className="btn-radiant px-4 py-2 rounded-xl text-xs font-bold text-white"
-                >
-                  Pay Due Now
-                </button>
-              </form>
-            </div>
-            {b2bPayMessage && (
-              <div className="text-xs font-bold text-emerald-300 bg-emerald-950/60 border border-emerald-600/40 rounded-lg px-3 py-2">
-                {b2bPayMessage}
-              </div>
-            )}
-          </div>
-
-          <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-4 shadow-xl">
-            <h2 className="text-lg font-bold text-white">
-              Partner Samples, Due &amp; A4 Reports ({partnerPatients.length})
-            </h2>
-            {partnerPatients.length === 0 ? (
-              <p className="text-sm text-slate-400">
-                No B2B samples found yet for {loggedInB2BPartner.partner_name}.
-              </p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
-                      <th className="py-2.5 px-3">Reg No &amp; Date</th>
-                      <th className="py-2.5 px-3">Patient</th>
-                      <th className="py-2.5 px-3">Tests</th>
-                      <th className="py-2.5 px-3">Net / Due</th>
-                      <th className="py-2.5 px-3">Status</th>
-                      <th className="py-2.5 px-3 text-right">A4 Report (LH / No LH)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800">
-                    {partnerPatients.map((pt) => (
-                      <tr key={pt.id} className="hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 text-xs">
-                          <div className="font-mono text-blue-300 font-bold">{pt.reg_no}</div>
-                          <div className="text-slate-400">{pt.visit_date}</div>
-                        </td>
-                        <td className="py-2.5 px-3 font-bold text-white">
-                          {pt.title} {pt.patient_name}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-300">
-                          {(pt.tests || []).map((t) => t.name).join(', ') || '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs">
-                          <div className="font-bold text-emerald-300">
-                            Net: ₹{Number(pt.net_payable || 0).toFixed(0)}
-                          </div>
-                          <div className="font-bold text-amber-400">
-                            Due: ₹{Number(pt.balance_due || 0).toFixed(0)}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 text-xs">
-                          <span className="px-2.5 py-1 rounded-full bg-blue-950 border border-blue-700 text-blue-200 font-bold">
-                            {pt.results_entered ? 'Report Ready' : pt.sample_status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          <div className="inline-flex flex-wrap justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                generateA4Report(pt, labBranding, {
-                                  withLetterhead: true,
-                                  downloadOnly: true,
-                                })
-                              }
-                              className="btn-radiant px-2.5 py-1 rounded text-xs font-bold text-white"
-                            >
-                              Download A4 (With LH)
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                generateA4Report(pt, labBranding, {
-                                  withLetterhead: false,
-                                  downloadOnly: true,
-                                })
-                              }
-                              className="btn-radiant px-2.5 py-1 rounded text-xs font-bold text-white"
-                            >
-                              Download A4 (No LH)
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-xl">
-            <h2 className="text-base font-bold text-white">
-              Settings — Change Password (Registered Mobile / Gmail OTP)
-            </h2>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => handleSendB2BPortalOtp('mobile')}
-                className={`rounded-lg px-3 py-1.5 text-xs font-bold border ${
-                  b2bChgChannel === 'mobile'
-                    ? 'bg-sky-600 border-sky-400 text-white'
-                    : 'bg-slate-950 border-slate-700 text-slate-300'
-                }`}
-              >
-                Send OTP to Mobile{' '}
-                {loggedInB2BPartner.phone
-                  ? `(${maskContactTarget('mobile', loggedInB2BPartner.phone)})`
-                  : '(None)'}
+                Lab Orders
               </button>
               <button
                 type="button"
-                onClick={() => handleSendB2BPortalOtp('email')}
-                className={`rounded-lg px-3 py-1.5 text-xs font-bold border ${
-                  b2bChgChannel === 'email'
-                    ? 'bg-sky-600 border-sky-400 text-white'
-                    : 'bg-slate-950 border-slate-700 text-slate-300'
-                }`}
+                onClick={() => setPortalTab('reports')}
+                style={
+                  portalTab === 'reports'
+                    ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                    : BLUE_BLACK_RADIANT_STYLE
+                }
+                className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold text-white transition-transform hover:scale-[1.02]"
               >
-                Send OTP to Gmail{' '}
-                {loggedInB2BPartner.email
-                  ? `(${maskContactTarget('email', loggedInB2BPartner.email)})`
-                  : '(None)'}
+                Reports
               </button>
+            </nav>
+
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setUserMenuOpen((prev) => !prev)}
+                className="flex items-center gap-2 rounded-xl bg-slate-700/90 border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-600"
+              >
+                <span className="text-red-500 text-sm leading-none">⚙</span>
+                <span className="truncate max-w-[150px]">
+                  {displayUser} <span className="text-slate-300">(Viewer)</span>
+                </span>
+                <span className="text-[10px] text-slate-300">▾</span>
+              </button>
+
+              {userMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-48 rounded-xl bg-slate-900 border border-slate-700 p-1.5 shadow-2xl space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      setShowProfilePanel((prev) => !prev);
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs text-slate-200 hover:bg-slate-800"
+                  >
+                    Profile &amp; Password
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleB2BLogoutToPartnerLogin}
+                    style={RED_BLACK_RADIANT_BTN_STYLE}
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-bold text-white"
+                  >
+                    Logout
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <div className="max-w-7xl mx-auto p-4 md:p-6 space-y-4">
+          <div className="bg-slate-900/90 border border-slate-800 rounded-xl px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+              <span className="text-slate-400">
+                Discount:{' '}
+                <strong className="text-blue-300">
+                  {loggedInB2BPartner.discount_percent}%
+                </strong>
+              </span>
+              <span className="text-slate-400">
+                Balance Due:{' '}
+                <strong className="text-amber-400">₹{livePartnerDue.toFixed(2)}</strong>
+              </span>
+              {b2bPayMessage && (
+                <span className="text-blue-300 font-medium">{b2bPayMessage}</span>
+              )}
             </div>
 
-            {b2bChgOtpSent && !b2bChgOtpVerified && (
-              <div className="flex flex-wrap gap-2">
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={b2bChgOtpInput}
-                  onChange={(e) => setB2bChgOtpInput(e.target.value.replace(/\D/g, ''))}
-                  placeholder="Enter 6-digit OTP"
-                  className="w-44 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white text-center font-bold tracking-widest"
-                />
-                <button
-                  type="button"
-                  onClick={handleVerifyB2BPortalOtp}
-                  className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white"
-                >
-                  Verify OTP
-                </button>
-              </div>
-            )}
-
-            {b2bPassStatus && (
-              <div className="text-xs font-semibold text-emerald-300">{b2bPassStatus}</div>
-            )}
-
-            <form onSubmit={handleUpdateB2BPortalPassword} className="flex flex-wrap gap-2">
+            <form onSubmit={handleB2BPartnerPayDue} className="flex flex-wrap items-center gap-2">
               <input
-                type="password"
-                value={b2bNewPass}
-                onChange={(e) => setB2bNewPass(e.target.value)}
-                placeholder="Enter new B2B password"
-                className="w-60 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+                type="number"
+                step="0.01"
+                value={b2bPayAmount}
+                onChange={(e) => setB2bPayAmount(e.target.value)}
+                placeholder="Pay amount (₹)"
+                className="w-36 rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
               />
               <button
                 type="submit"
-                className="btn-radiant px-4 py-2 rounded-xl text-xs font-bold text-white"
+                style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold text-white transition-transform hover:scale-[1.02]"
               >
-                Update Password
+                Pay Due Now
               </button>
             </form>
           </div>
+
+          {showProfilePanel && (
+            <div className="bg-slate-900/95 border border-slate-700 rounded-xl p-5 space-y-4 shadow-xl">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <h2 className="text-sm font-bold text-white">
+                  Profile &amp; Change Password (OTP Verification)
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowProfilePanel(false)}
+                  className="text-xs text-slate-400 hover:text-white"
+                >
+                  ✕ Close
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div className="bg-slate-950 border border-slate-800 rounded-lg p-3">
+                  <div className="text-slate-400">Username</div>
+                  <div className="font-mono text-blue-300 font-semibold mt-0.5">
+                    {loggedInB2BPartner.b2b_username || '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-lg p-3">
+                  <div className="text-slate-400">Mobile</div>
+                  <div className="text-slate-200 mt-0.5">{loggedInB2BPartner.phone || '—'}</div>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-lg p-3">
+                  <div className="text-slate-400">Email</div>
+                  <div className="text-slate-200 mt-0.5">{loggedInB2BPartner.email || '—'}</div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSendB2BPortalOtp('mobile')}
+                  style={b2bChgChannel === 'mobile' ? BLUE_BLACK_RADIANT_ACTIVE_STYLE : undefined}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${
+                    b2bChgChannel === 'mobile'
+                      ? 'text-white'
+                      : 'bg-slate-950 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  Send OTP to Mobile{' '}
+                  {loggedInB2BPartner.phone
+                    ? `(${maskContactTarget('mobile', loggedInB2BPartner.phone)})`
+                    : '(None)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSendB2BPortalOtp('email')}
+                  style={b2bChgChannel === 'email' ? BLUE_BLACK_RADIANT_ACTIVE_STYLE : undefined}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${
+                    b2bChgChannel === 'email'
+                      ? 'text-white'
+                      : 'bg-slate-950 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  Send OTP to Gmail{' '}
+                  {loggedInB2BPartner.email
+                    ? `(${maskContactTarget('email', loggedInB2BPartner.email)})`
+                    : '(None)'}
+                </button>
+              </div>
+
+              {b2bChgOtpSent && !b2bChgOtpVerified && (
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={b2bChgOtpInput}
+                    onChange={(e) => setB2bChgOtpInput(e.target.value.replace(/\D/g, ''))}
+                    placeholder="Enter 6-digit OTP"
+                    className="w-44 rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white text-center font-bold tracking-widest"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleVerifyB2BPortalOtp}
+                    style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                    className="rounded-lg px-3.5 py-1.5 text-xs font-extrabold text-white"
+                  >
+                    Verify OTP
+                  </button>
+                </div>
+              )}
+
+              {b2bPassStatus && (
+                <div className="text-xs font-medium text-blue-300">{b2bPassStatus}</div>
+              )}
+
+              <form onSubmit={handleUpdateB2BPortalPassword} className="flex flex-wrap gap-2">
+                <input
+                  type="password"
+                  value={b2bNewPass}
+                  onChange={(e) => setB2bNewPass(e.target.value)}
+                  placeholder="Enter new B2B password"
+                  className="w-60 rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white"
+                />
+                <button
+                  type="submit"
+                  style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                  className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white"
+                >
+                  Update Password
+                </button>
+              </form>
+            </div>
+          )}
+
+          <form
+            onSubmit={handleApplyPortalSearch}
+            className="bg-slate-900/90 border border-slate-800 rounded-xl p-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2"
+          >
+            <input
+              type="text"
+              value={portalSearchInputs.patientName}
+              onChange={(e) =>
+                setPortalSearchInputs((prev) => ({ ...prev, patientName: e.target.value }))
+              }
+              placeholder="Patient name"
+              className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={portalSearchInputs.patientNo}
+              onChange={(e) =>
+                setPortalSearchInputs((prev) => ({ ...prev, patientNo: e.target.value }))
+              }
+              placeholder="Patient / Reg no"
+              className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={portalSearchInputs.ipOpNo}
+              onChange={(e) =>
+                setPortalSearchInputs((prev) => ({ ...prev, ipOpNo: e.target.value }))
+              }
+              placeholder="IP / OP type"
+              className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={portalSearchInputs.mobileNo}
+              onChange={(e) =>
+                setPortalSearchInputs((prev) => ({ ...prev, mobileNo: e.target.value }))
+              }
+              placeholder="Mobile no"
+              className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={portalSearchInputs.labOrTest}
+              onChange={(e) =>
+                setPortalSearchInputs((prev) => ({ ...prev, labOrTest: e.target.value }))
+              }
+              placeholder="Lab no / Test name"
+              className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+            />
+            <button
+              type="submit"
+              style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+              className="rounded-xl px-3 py-1.5 text-xs font-extrabold text-white"
+            >
+              Search
+            </button>
+            <button
+              type="button"
+              onClick={handleResetPortalSearch}
+              className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200"
+            >
+              Reset
+            </button>
+          </form>
+
+          {portalTab === 'orders' ? (
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+              <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                <h2 className="text-sm font-bold text-white">
+                  Lab Orders ({partnerPatients.length})
+                </h2>
+              </div>
+
+              {partnerPatients.length === 0 ? (
+                <div className="p-6 text-xs text-slate-400">
+                  No B2B lab orders found for {loggedInB2BPartner.partner_name}.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 text-[11px] uppercase">
+                        <th className="py-2.5 px-3">Order Date</th>
+                        <th className="py-2.5 px-3">Patient</th>
+                        <th className="py-2.5 px-3">Reg / Lab No</th>
+                        <th className="py-2.5 px-3">Registration Type</th>
+                        <th className="py-2.5 px-3">Venue</th>
+                        <th className="py-2.5 px-3">Referred By</th>
+                        <th className="py-2.5 px-3">Ref. Center</th>
+                        <th className="py-2.5 px-3">Tests</th>
+                        <th className="py-2.5 px-3 text-right">Reports</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {partnerPatients.map((pt) => {
+                        const badge = getOrderStatusBadge(pt);
+                        return (
+                          <tr key={pt.id} className="hover:bg-slate-800/40 align-top">
+                            <td className="py-2.5 px-3 font-mono text-slate-300 whitespace-nowrap">
+                              {pt.visit_date}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-semibold text-white">
+                                {pt.title} {pt.patient_name}
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                {pt.age} {pt.age_unit}/{pt.gender}
+                                {pt.phone ? ` • ${pt.phone}` : ''}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-blue-300 whitespace-nowrap">
+                              {pt.reg_no}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                              {pt.patient_type || 'B2B'}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300">
+                              {pt.address || labBranding.address || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300">
+                              {pt.referring_doctor || 'Self'}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300">
+                              {pt.b2b_partner_name || loggedInB2BPartner.partner_name}
+                            </td>
+                            <td className="py-2.5 px-3 space-y-1">
+                              <span className="inline-block px-2 py-0.5 rounded-full bg-slate-800 text-slate-200 text-[11px]">
+                                {(pt.tests || []).length} Lab Tests
+                              </span>
+                              <div>
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-full border text-[10px] font-medium ${badge.className}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    generateA4Report(pt, labBranding, {
+                                      withLetterhead: true,
+                                    })
+                                  }
+                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold text-white"
+                                >
+                                  Show
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailPatient(pt)}
+                                  className="rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200"
+                                >
+                                  Details
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-white">
+                  Reports ({partnerPatients.length})
+                </h2>
+                {selectedReportIds.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-300">
+                      {selectedReportIds.length} selected
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handlePrintSelectedReports(true)}
+                      style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                      className="px-3 py-1 rounded-xl text-xs font-extrabold text-white"
+                    >
+                      Print selected (With LH)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePrintSelectedReports(false)}
+                      className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1 text-xs font-medium text-slate-200"
+                    >
+                      Print selected (No LH)
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {partnerPatients.length === 0 ? (
+                <div className="p-6 text-xs text-slate-400">
+                  No reports available yet for {loggedInB2BPartner.partner_name}.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 text-[11px] uppercase">
+                        <th className="py-2.5 px-3 w-8">
+                          <input
+                            type="checkbox"
+                            checked={
+                              partnerPatients.length > 0 &&
+                              selectedReportIds.length === partnerPatients.length
+                            }
+                            onChange={toggleSelectAllReports}
+                            aria-label="Select all reports"
+                          />
+                        </th>
+                        <th className="py-2.5 px-3">Date</th>
+                        <th className="py-2.5 px-3">Name</th>
+                        <th className="py-2.5 px-3">IP/OP</th>
+                        <th className="py-2.5 px-3">Reg / Lab No</th>
+                        <th className="py-2.5 px-3">Ref. By</th>
+                        <th className="py-2.5 px-3">Ref. Center</th>
+                        <th className="py-2.5 px-3">Prescribed Tests</th>
+                        <th className="py-2.5 px-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {partnerPatients.map((pt) => {
+                        const isChecked = selectedReportIds.includes(pt.id);
+                        const isMenuOpen = openPrintMenuId === pt.id;
+                        return (
+                          <tr key={pt.id} className="hover:bg-slate-800/40 align-top">
+                            <td className="py-2.5 px-3">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleReportSelection(pt.id)}
+                                aria-label={`Select ${pt.patient_name}`}
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-slate-300 whitespace-nowrap">
+                              {pt.visit_date}
+                            </td>
+                            <td className="py-2.5 px-3 font-semibold text-white">
+                              {pt.title} {pt.patient_name}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                              {pt.patient_type === 'B2B' ? 'B2B' : 'OP'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-blue-300 whitespace-nowrap">
+                              {pt.reg_no}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300">
+                              {pt.referring_doctor || 'Self'}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300">
+                              {pt.b2b_partner_name || loggedInB2BPartner.partner_name}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="flex flex-wrap gap-1">
+                                {(pt.tests || []).length === 0 ? (
+                                  <span className="text-slate-500">—</span>
+                                ) : (
+                                  (pt.tests || []).map((t) => (
+                                    <span
+                                      key={t.id}
+                                      className="px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[10px] text-slate-200"
+                                    >
+                                      {t.code || t.name}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap relative">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    generateA4Report(pt, labBranding, {
+                                      withLetterhead: true,
+                                    })
+                                  }
+                                  style={ROYAL_BLUE_YELLOW_BTN_STYLE}
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold text-white"
+                                >
+                                  Show
+                                </button>
+                                <div className="relative">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setOpenPrintMenuId(isMenuOpen ? null : pt.id)
+                                    }
+                                    className="rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200"
+                                  >
+                                    Print ▾
+                                  </button>
+                                  {isMenuOpen && (
+                                    <div className="absolute right-0 mt-1 z-30 w-48 rounded-lg bg-slate-900 border border-slate-700 p-1 shadow-2xl text-left">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenPrintMenuId(null);
+                                          generateA4Report(pt, labBranding, {
+                                            withLetterhead: true,
+                                          });
+                                        }}
+                                        className="w-full text-left px-2.5 py-1.5 rounded text-[11px] text-white hover:bg-slate-800"
+                                      >
+                                        Print (With LH)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenPrintMenuId(null);
+                                          generateA4Report(pt, labBranding, {
+                                            withLetterhead: false,
+                                          });
+                                        }}
+                                        className="w-full text-left px-2.5 py-1.5 rounded text-[11px] text-white hover:bg-slate-800"
+                                      >
+                                        Print (No LH)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenPrintMenuId(null);
+                                          generateA4Report(pt, labBranding, {
+                                            withLetterhead: true,
+                                            downloadOnly: true,
+                                          });
+                                        }}
+                                        className="w-full text-left px-2.5 py-1.5 rounded text-[11px] text-blue-300 hover:bg-slate-800"
+                                      >
+                                        Download PDF (With LH)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenPrintMenuId(null);
+                                          generateA4Report(pt, labBranding, {
+                                            withLetterhead: false,
+                                            downloadOnly: true,
+                                          });
+                                        }}
+                                        className="w-full text-left px-2.5 py-1.5 rounded text-[11px] text-blue-300 hover:bg-slate-800"
+                                      >
+                                        Download PDF (No LH)
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {detailPatient && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 max-w-2xl w-full max-h-[85vh] overflow-y-auto space-y-4 shadow-2xl">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-base font-bold text-white">
+                      {detailPatient.title} {detailPatient.patient_name} ({detailPatient.reg_no})
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Date: {detailPatient.visit_date} • Net: ₹
+                      {Number(detailPatient.net_payable || 0).toFixed(0)} • Due: ₹
+                      {Number(detailPatient.balance_due || 0).toFixed(0)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDetailPatient(null)}
+                    className="rounded-lg bg-slate-800 px-3 py-1 text-xs text-slate-200"
+                  >
+                    ✕ Close
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  {(detailPatient.tests || []).map((test) => (
+                    <div
+                      key={test.id}
+                      className="rounded-xl border border-slate-800 bg-slate-950 p-3 space-y-2"
+                    >
+                      <div className="text-xs font-bold text-blue-300">{test.name}</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        {(test.parameters || []).map((param) => {
+                          const val = detailPatient.results?.[param.id] ?? '';
+                          const flag = evaluateB2BFlag(
+                            val,
+                            param,
+                            detailPatient.gender,
+                            Number(detailPatient.age) || undefined
+                          );
+                          const isAbn = Boolean(val) && flag !== 'N';
+                          return (
+                            <div
+                              key={param.id}
+                              className={`rounded px-2.5 py-1.5 border flex items-center justify-between ${
+                                isAbn
+                                  ? 'bg-red-950/60 border-red-500/60 text-white font-bold'
+                                  : 'bg-slate-900 border-slate-800 text-slate-200'
+                              }`}
+                            >
+                              <span className="truncate">{param.name}</span>
+                              <span className="font-mono">
+                                {val || 'Pending'} {param.unit}
+                                {isAbn && <span className="ml-1 text-amber-300">[{flag}]</span>}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1072,10 +1723,10 @@ export default function B2BPartnerManagementPage() {
       <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-slate-900/95 border border-blue-800/70 rounded-2xl p-6 space-y-5 shadow-2xl">
           <div className="text-center border-b border-slate-800 pb-4">
-            <span className="text-xs font-bold uppercase tracking-wider text-blue-400">
-              DRN DIGITAL LAB SOFTWARE
+            <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-cyan-950/90 border border-cyan-400/70 text-cyan-300">
+              DRN LAB LIMS
             </span>
-            <h1 className="text-2xl font-bold text-white mt-1">B2B Partner Login</h1>
+            <h1 className="text-2xl font-bold text-white mt-2">B2B Partner Login</h1>
             <p className="text-xs text-slate-400 mt-1">
               Sign in with the Username &amp; Password created for your B2B Partner Lab
             </p>
@@ -1120,7 +1771,8 @@ export default function B2BPartnerManagementPage() {
                   />
                   <button
                     type="submit"
-                    className="btn-radiant w-full py-2.5 rounded-xl font-bold text-xs text-white"
+                    style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                    className="w-full py-2.5 rounded-xl font-extrabold text-xs text-white"
                   >
                     Find Account
                   </button>
@@ -1131,11 +1783,12 @@ export default function B2BPartnerManagementPage() {
                     <button
                       type="button"
                       onClick={() => handleSendB2BForgotOtp('mobile')}
-                      className={`rounded-lg py-2 text-xs font-bold border ${
+                      style={
                         b2bForgotChannel === 'mobile'
-                          ? 'bg-sky-600 border-sky-400 text-white'
-                          : 'bg-slate-950 border-slate-700 text-slate-300'
-                      }`}
+                          ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                          : BLUE_BLACK_RADIANT_STYLE
+                      }
+                      className="rounded-lg py-2 text-xs font-bold text-white"
                     >
                       Mobile OTP{' '}
                       {b2bForgotTarget.phone
@@ -1145,11 +1798,12 @@ export default function B2BPartnerManagementPage() {
                     <button
                       type="button"
                       onClick={() => handleSendB2BForgotOtp('email')}
-                      className={`rounded-lg py-2 text-xs font-bold border ${
+                      style={
                         b2bForgotChannel === 'email'
-                          ? 'bg-sky-600 border-sky-400 text-white'
-                          : 'bg-slate-950 border-slate-700 text-slate-300'
-                      }`}
+                          ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                          : BLUE_BLACK_RADIANT_STYLE
+                      }
+                      className="rounded-lg py-2 text-xs font-bold text-white"
                     >
                       Gmail OTP{' '}
                       {b2bForgotTarget.email
@@ -1164,12 +1818,15 @@ export default function B2BPartnerManagementPage() {
                       required
                       value={b2bForgotOtpCode}
                       onChange={(e) => setB2bForgotOtpCode(e.target.value.replace(/\D/g, ''))}
-                      placeholder={b2bForgotOtpSent ? 'Enter 6-digit OTP' : 'Select Mobile or Gmail OTP'}
+                      placeholder={
+                        b2bForgotOtpSent ? 'Enter 6-digit OTP' : 'Select Mobile or Gmail OTP'
+                      }
                       className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-center text-base font-bold tracking-widest text-white"
                     />
                     <button
                       type="submit"
-                      className="w-full rounded-lg bg-emerald-600 py-2 text-xs font-bold text-white"
+                      style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                      className="w-full rounded-xl py-2 text-xs font-extrabold text-white"
                     >
                       Verify OTP
                     </button>
@@ -1187,7 +1844,8 @@ export default function B2BPartnerManagementPage() {
                   />
                   <button
                     type="submit"
-                    className="btn-radiant w-full py-2.5 rounded-xl font-bold text-xs text-white"
+                    style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                    className="w-full py-2.5 rounded-xl font-extrabold text-xs text-white"
                   >
                     Save New Password
                   </button>
@@ -1240,7 +1898,8 @@ export default function B2BPartnerManagementPage() {
 
               <button
                 type="submit"
-                className="btn-radiant w-full py-2.5 rounded-xl font-bold text-sm text-white"
+                style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                className="w-full py-2.5 rounded-xl font-extrabold text-sm text-white"
               >
                 Login to B2B Portal
               </button>
@@ -1265,11 +1924,17 @@ export default function B2BPartnerManagementPage() {
       <div className="max-w-6xl mx-auto space-y-6">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-slate-900/90 border border-blue-900/50 rounded-2xl p-5 shadow-xl">
           <div>
-            <h1 className="text-2xl font-bold text-white tracking-tight">
-              B2B Partner Labs &amp; Collection Centers
-            </h1>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="text-2xl font-bold text-white tracking-tight">
+                B2B Partner Labs &amp; Collection Centers
+              </h1>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-cyan-950/90 border border-cyan-400/70 text-cyan-300">
+                DRN LAB LIMS
+              </span>
+            </div>
             <p className="text-sm text-blue-300 mt-1">
-              Register B2B Clinics/Labs with Login Username &amp; Password, Set Discount Rates &amp; Settle Balances
+              Register B2B Clinics/Labs with Login Username &amp; Password, Set Discount Rates
+              &amp; Settle Balances
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -1283,14 +1948,16 @@ export default function B2BPartnerManagementPage() {
             </div>
             <Link
               href="/lab"
-              className="btn-radiant px-4 py-2.5 rounded-xl font-semibold text-sm text-white"
+              style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+              className="px-4 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
             >
               ← Back to Lab Software
             </Link>
             <button
               type="button"
               onClick={handleLogoutEverywhere}
-              className="btn-radiant-danger px-4 py-2.5 rounded-xl font-semibold text-sm text-white"
+              style={RED_BLACK_RADIANT_BTN_STYLE}
+              className="px-4 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
             >
               Logout
             </button>
@@ -1318,7 +1985,8 @@ export default function B2BPartnerManagementPage() {
               + Register New B2B Partner Lab / Clinic / Collection Center
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Set a B2B Username &amp; Password so the partner lab can log in directly to view their B2B portal.
+              Set a B2B Username &amp; Password so the partner lab can log in directly to view
+              their B2B portal.
             </p>
           </div>
 
@@ -1449,7 +2117,8 @@ export default function B2BPartnerManagementPage() {
             <button
               type="submit"
               disabled={saving}
-              className="btn-radiant px-5 py-2.5 rounded-xl font-semibold text-sm text-white"
+              style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+              className="px-5 py-2.5 rounded-xl font-extrabold text-sm text-white transition-transform hover:scale-[1.02]"
             >
               {saving ? 'Saving Partner...' : '+ Register B2B Partner Lab'}
             </button>
@@ -1507,7 +2176,7 @@ export default function B2BPartnerManagementPage() {
                         </div>
                         <div>
                           <span className="text-slate-400">Pass:</span>{' '}
-                          <span className="font-mono text-emerald-300">
+                          <span className="font-mono text-blue-200">
                             {p.b2b_password || '—'}
                           </span>
                         </div>
@@ -1534,14 +2203,16 @@ export default function B2BPartnerManagementPage() {
                               setSettlingPartner(p);
                               setSettleAmount(String(p.balance_due || ''));
                             }}
-                            className="btn-radiant px-3 py-1.5 rounded-lg text-xs font-semibold text-white"
+                            style={BLUE_BLACK_RADIANT_STYLE}
+                            className="px-3 py-1.5 rounded-xl text-xs font-extrabold text-white"
                           >
                             Settle Balance
                           </button>
                           <button
                             type="button"
                             onClick={() => setPendingDeletePartner(p)}
-                            className="btn-radiant-danger px-3 py-1.5 rounded-lg text-xs font-semibold text-white"
+                            style={RED_BLACK_RADIANT_BTN_STYLE}
+                            className="px-3 py-1.5 rounded-xl text-xs font-extrabold text-white"
                           >
                             Delete
                           </button>
@@ -1574,7 +2245,8 @@ export default function B2BPartnerManagementPage() {
                 <button
                   type="button"
                   onClick={() => void confirmDeletePartner()}
-                  className="btn-radiant-danger px-4 py-2 rounded-lg text-xs font-semibold text-white"
+                  style={RED_BLACK_RADIANT_BTN_STYLE}
+                  className="px-4 py-2 rounded-xl text-xs font-extrabold text-white"
                 >
                   Confirm Delete
                 </button>
@@ -1615,14 +2287,16 @@ export default function B2BPartnerManagementPage() {
                 <button
                   type="button"
                   onClick={() => setSettlingPartner(null)}
-                  className="btn-radiant-danger px-4 py-2 rounded-lg text-xs font-semibold text-white"
+                  style={RED_BLACK_RADIANT_BTN_STYLE}
+                  className="px-4 py-2 rounded-xl text-xs font-extrabold text-white"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="btn-radiant px-4 py-2 rounded-lg text-xs font-semibold text-white"
+                  style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                  className="px-4 py-2 rounded-xl text-xs font-extrabold text-white"
                 >
                   {saving ? 'Recording...' : 'Confirm Payment'}
                 </button>
