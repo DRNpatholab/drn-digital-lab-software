@@ -48,6 +48,44 @@ function tenantKey(base: string, idOrUser?: string | null): string {
   return `${base}__${safe}`;
 }
 
+function getOrCreateDeviceId(): string {
+  if (typeof window === 'undefined') return 'server';
+  let devId = localStorage.getItem('drn_device_id');
+  if (!devId) {
+    devId = `dev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem('drn_device_id', devId);
+  }
+  return devId;
+}
+
+function detectDeviceLabel(): { label: string; type: 'desktop' | 'mobile' } {
+  if (typeof navigator === 'undefined') return { label: 'Unknown Device', type: 'desktop' };
+  const ua = navigator.userAgent;
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  let os = 'Desktop';
+  if (/Windows/i.test(ua)) os = 'Windows PC';
+  else if (/Mac OS/i.test(ua)) os = 'Mac';
+  else if (/Linux/i.test(ua)) os = 'Linux PC';
+  if (/Android/i.test(ua)) os = 'Android Mobile';
+  else if (/iPhone|iPad/i.test(ua)) os = 'iPhone / iPad';
+
+  let browser = 'Browser';
+  if (/Edg/i.test(ua)) browser = 'Edge';
+  else if (/Chrome/i.test(ua)) browser = 'Chrome';
+  else if (/Firefox/i.test(ua)) browser = 'Firefox';
+  else if (/Safari/i.test(ua)) browser = 'Safari';
+
+  return { label: `${os} (${browser})`, type: isMobile ? 'mobile' : 'desktop' };
+}
+
+interface ConnectedDeviceSession {
+  device_id: string;
+  device_label: string;
+  device_type: 'desktop' | 'mobile';
+  last_seen_at: string;
+  is_revoked?: boolean;
+}
+
 function createEmptyBranding(labName = ''): LabBrandingConfig {
   return {
     lab_name: labName,
@@ -111,11 +149,13 @@ type LabViewTab =
   | 'billing'
   | 'today'
   | 'history'
-  | 'referral_income'
+  | 'owner_dashboard'
   | 'subscription'
   | 'settings';
 
 type LiveSyncStatus = 'connecting' | 'live' | 'reconnecting';
+type OwnerPeriod = 'today' | '7d' | '30d' | '1y';
+type OwnerGranularity = 'day' | 'month' | 'year';
 
 interface PlatformConfig {
   upi_id: string;
@@ -167,6 +207,18 @@ const LAB_NAME_COLOR_PRESETS: Array<{ label: string; hex: string }> = [
   { label: 'Jet Black', hex: '#0f172a' },
   { label: 'Teal Cyan', hex: '#0f766e' },
 ];
+
+const MENU_DARK_BTN_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #020617 0%, #090d16 60%, #1e293b 100%)',
+  boxShadow: '0 0 12px rgba(15, 23, 42, 0.9), inset 0 1px 0 rgba(148, 163, 184, 0.25)',
+  border: '1.5px solid #475569',
+};
+
+const COLORFUL_SETTINGS_BTN_STYLE: React.CSSProperties = {
+  background: 'linear-gradient(135deg, #0284c7 0%, #6366f1 50%, #ec4899 100%)',
+  boxShadow: '0 0 16px rgba(99, 102, 241, 0.65), 0 0 8px rgba(236, 72, 153, 0.45)',
+  border: '1.5px solid rgba(244, 114, 182, 0.85)',
+};
 
 const GREEN_BLACK_RADIANT_STYLE: React.CSSProperties = {
   background: 'linear-gradient(135deg, #050507 0%, #052e16 52%, #15803d 100%)',
@@ -508,7 +560,27 @@ export default function ClientLabPortal() {
   const [activeTab, setActiveTab] = useState<LabViewTab>('dashboard');
   const [dashRange, setDashRange] = useState<'today' | '7d' | '30d' | 'all'>('7d');
   const [showPackageListView, setShowPackageListView] = useState(false);
-  const [referralSubView, setReferralSubView] = useState<'referrals' | 'income'>('referrals');
+
+  const [deviceId, setDeviceId] = useState<string>('');
+  const [connectedDevices, setConnectedDevices] = useState<ConnectedDeviceSession[]>([]);
+
+  const [ownerPasscode, setOwnerPasscode] = useState<string>('123456');
+  const [showOwnerGateModal, setShowOwnerGateModal] = useState(false);
+  const [ownerGateInput, setOwnerGateInput] = useState('');
+  const [ownerGateError, setOwnerGateError] = useState('');
+  const [ownerUnlocked, setOwnerUnlocked] = useState(false);
+  const [ownerSubTab, setOwnerSubTab] = useState<
+    'overview' | 'revenue' | 'referrals' | 'audit' | 'passcode'
+  >('overview');
+  const [ownerGraphPeriod, setOwnerGraphPeriod] = useState<OwnerPeriod>('7d');
+  const [ownerDetailGranularity, setOwnerDetailGranularity] = useState<OwnerGranularity>('day');
+  const [collapsedOwnerGroups, setCollapsedOwnerGroups] = useState<Record<string, boolean>>({});
+  const [doctorCommissions, setDoctorCommissions] = useState<Record<string, number>>({});
+  const [otherExpenses, setOtherExpenses] = useState<number>(0);
+  const [oldPasscodeInput, setOldPasscodeInput] = useState('');
+  const [newOwnerPasscodeInput, setNewOwnerPasscodeInput] = useState('');
+  const [confirmOwnerPasscodeInput, setConfirmOwnerPasscodeInput] = useState('');
+  const [passcodeChangeMsg, setPasscodeChangeMsg] = useState('');
 
   const [dismissedExpiryWarningForDate, setDismissedExpiryWarningForDate] =
     useState<string>('');
@@ -656,6 +728,177 @@ export default function ClientLabPortal() {
   const [whatsappSharePatient, setWhatsappSharePatient] = useState<PatientLabRecord | null>(null);
 
   const storageScopeId = labId || labUsername || 'default';
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || authChecking) return;
+    const myDevId = getOrCreateDeviceId();
+    setDeviceId(myDevId);
+    const info = detectDeviceLabel();
+    const sessKey = tenantKey('drn_connected_devices_v1', storageScopeId);
+
+    const syncDevices = async () => {
+      const nowIso = new Date().toISOString();
+      let list: ConnectedDeviceSession[] = [];
+      try {
+        list = JSON.parse(localStorage.getItem(sessKey) || '[]');
+      } catch {
+        list = [];
+      }
+
+      const existingIdx = list.findIndex((d) => d.device_id === myDevId);
+      if (existingIdx >= 0 && list[existingIdx].is_revoked) {
+        await handleLogout();
+        return;
+      }
+
+      const me: ConnectedDeviceSession = {
+        device_id: myDevId,
+        device_label: info.label,
+        device_type: info.type,
+        last_seen_at: nowIso,
+        is_revoked: false,
+      };
+      if (existingIdx >= 0) {
+        list[existingIdx] = me;
+      } else {
+        list = [me, ...list];
+      }
+
+      const activeList = list.filter((d) => !d.is_revoked);
+      setConnectedDevices(activeList);
+      safeSetLocalStorage(sessKey, JSON.stringify(list));
+
+      try {
+        const supabase = getSupabase();
+        await supabase.from('lab_sessions').upsert(
+          {
+            lab_id: storageScopeId,
+            device_id: myDevId,
+            device_label: info.label,
+            device_type: info.type,
+            last_seen_at: nowIso,
+            is_revoked: false,
+          },
+          { onConflict: 'lab_id,device_id' }
+        );
+
+        const { data: rows } = await supabase
+          .from('lab_sessions')
+          .select('*')
+          .eq('lab_id', storageScopeId);
+
+        if (Array.isArray(rows) && rows.length > 0) {
+          const myRemote = rows.find((r: any) => r.device_id === myDevId);
+          if (myRemote?.is_revoked) {
+            await handleLogout();
+            return;
+          }
+          setConnectedDevices(rows.filter((r: any) => !r.is_revoked));
+        }
+      } catch {
+        // Local session fallback
+      }
+    };
+
+    void syncDevices();
+    const timer = setInterval(() => void syncDevices(), 20000);
+    return () => clearInterval(timer);
+  }, [authChecking, storageScopeId]);
+
+  async function handleRemoveDevice(targetDeviceId: string) {
+    const sessKey = tenantKey('drn_connected_devices_v1', storageScopeId);
+    const next = connectedDevices.filter((d) => d.device_id !== targetDeviceId);
+    setConnectedDevices(next);
+
+    try {
+      const stored: ConnectedDeviceSession[] = JSON.parse(localStorage.getItem(sessKey) || '[]');
+      const updated = stored.map((d) =>
+        d.device_id === targetDeviceId ? { ...d, is_revoked: true } : d
+      );
+      safeSetLocalStorage(sessKey, JSON.stringify(updated));
+    } catch {
+      // Ignore
+    }
+
+    try {
+      const supabase = getSupabase();
+      await supabase
+        .from('lab_sessions')
+        .update({ is_revoked: true })
+        .eq('lab_id', storageScopeId)
+        .eq('device_id', targetDeviceId);
+    } catch {
+      // Ignore if table not created yet
+    }
+
+    setStatusBanner({
+      type: 'ok',
+      text: 'Device removed. That system/mobile will be automatically logged out.',
+    });
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const savedPass = localStorage.getItem(tenantKey('drn_owner_passcode_v1', storageScopeId));
+    if (savedPass && savedPass.length === 6) setOwnerPasscode(savedPass);
+
+    try {
+      const savedComms = localStorage.getItem(tenantKey('drn_doctor_commissions_v1', storageScopeId));
+      if (savedComms) setDoctorCommissions(JSON.parse(savedComms));
+      const savedExp = localStorage.getItem(tenantKey('drn_other_expenses_v1', storageScopeId));
+      if (savedExp) setOtherExpenses(Number(savedExp) || 0);
+    } catch {
+      // Ignore
+    }
+  }, [storageScopeId]);
+
+  function handleOpenOwnerDashboardClick() {
+    if (ownerUnlocked) {
+      setActiveTab('owner_dashboard');
+      return;
+    }
+    setOwnerGateInput('');
+    setOwnerGateError('');
+    setShowOwnerGateModal(true);
+  }
+
+  function handleVerifyOwnerPasscode(e: React.FormEvent) {
+    e.preventDefault();
+    if (ownerGateInput.trim() === ownerPasscode) {
+      setOwnerUnlocked(true);
+      setShowOwnerGateModal(false);
+      setOwnerGateInput('');
+      setOwnerGateError('');
+      setOwnerSubTab('overview');
+      setActiveTab('owner_dashboard');
+    } else {
+      setOwnerGateError('Incorrect 6-digit passcode. (Default is 123456)');
+    }
+  }
+
+  function handleUpdateOwnerPasscode(e: React.FormEvent) {
+    e.preventDefault();
+    setPasscodeChangeMsg('');
+    if (oldPasscodeInput.trim() !== ownerPasscode) {
+      setPasscodeChangeMsg('Error: Old passcode is incorrect.');
+      return;
+    }
+    if (!/^\d{6}$/.test(newOwnerPasscodeInput.trim())) {
+      setPasscodeChangeMsg('Error: New passcode must be exactly 6 digits.');
+      return;
+    }
+    if (newOwnerPasscodeInput.trim() !== confirmOwnerPasscodeInput.trim()) {
+      setPasscodeChangeMsg('Error: New passcode and confirm passcode do not match.');
+      return;
+    }
+    const nextCode = newOwnerPasscodeInput.trim();
+    setOwnerPasscode(nextCode);
+    safeSetLocalStorage(tenantKey('drn_owner_passcode_v1', storageScopeId), nextCode);
+    setOldPasscodeInput('');
+    setNewOwnerPasscodeInput('');
+    setConfirmOwnerPasscodeInput('');
+    setPasscodeChangeMsg('Success: 6-digit Owner Dashboard passcode updated!');
+  }
 
   const allPackages: MasterHealthPackage[] = useMemo(
     () => [...customPackages, ...MASTER_HEALTH_PACKAGES],
@@ -899,8 +1142,7 @@ export default function ClientLabPortal() {
                 (l.id && activeObj.id && String(l.id) === String(activeObj.id)) ||
                 (l.username &&
                   activeObj.username &&
-                  String(l.username).toLowerCase() ===
-                    String(activeObj.username).toLowerCase())
+                  String(l.username).toLowerCase() === String(activeObj.username).toLowerCase())
             );
             if (latestAdminRow) {
               activeObj = { ...latestAdminRow, id: latestAdminRow.id || activeObj.id };
@@ -1395,6 +1637,11 @@ export default function ClientLabPortal() {
     [patients, todayStr]
   );
 
+  const deletedPatientsAudit = useMemo(
+    () => patients.filter((p) => Boolean(p.is_cancelled)),
+    [patients]
+  );
+
   const monthlyPatientsCount = useMemo(() => {
     const billedForMonth = patients.filter(
       (p) =>
@@ -1440,25 +1687,45 @@ export default function ClientLabPortal() {
       (p) => p.results_entered || p.sample_status === 'Report Ready'
     ).length;
 
-    const last7Days: Array<{ label: string; iso: string; count: number }> = [];
+    const last7Days: Array<{ label: string; iso: string; count: number; income: number }> = [];
+    const last12Months: Array<{ label: string; count: number; income: number }> = [];
     if (todayDate) {
       for (let i = 6; i >= 0; i--) {
         const dt = new Date(todayDate.getTime() - i * 86400000);
         const iso = dt.toISOString().split('T')[0];
         const dayLabel = dt.toLocaleDateString('en-US', { weekday: 'short' });
-        const count = active.filter((p) => p.visit_date === iso).length;
-        last7Days.push({ label: dayLabel, iso, count });
+        const dayPatients = active.filter((p) => p.visit_date === iso);
+        const count = dayPatients.length;
+        const income = dayPatients.reduce((s, p) => s + Number(p.paid_amount || 0), 0);
+        last7Days.push({ label: dayLabel, iso, count, income });
+      }
+      for (let i = 11; i >= 0; i--) {
+        const dt = new Date(todayDate.getFullYear(), todayDate.getMonth() - i, 1);
+        const ym = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+        const mP = active.filter((p) => (p.visit_date || '').startsWith(ym));
+        last12Months.push({
+          label: dt.toLocaleDateString('en-US', { month: 'short' }),
+          count: mP.length,
+          income: mP.reduce((s, p) => s + Number(p.paid_amount || 0), 0),
+        });
       }
     }
     const maxCount = Math.max(1, ...last7Days.map((d) => d.count));
+    const maxIncome = Math.max(1, ...last7Days.map((d) => d.income));
+    const maxMonthCount = Math.max(1, ...last12Months.map((d) => d.count));
 
-    const deptMap: Record<string, { dept: string; tests: number; revenue: number }> = {};
+    const deptMap: Record<
+      string,
+      { dept: string; tests: number; dispatched: number; pending: number }
+    > = {};
     filtered.forEach((p) => {
+      const isDispatched = Boolean(p.results_entered || p.sample_status === 'Report Ready');
       (p.tests || []).forEach((t) => {
         const key = t.department || 'General';
-        if (!deptMap[key]) deptMap[key] = { dept: key, tests: 0, revenue: 0 };
+        if (!deptMap[key]) deptMap[key] = { dept: key, tests: 0, dispatched: 0, pending: 0 };
         deptMap[key].tests += 1;
-        deptMap[key].revenue += Number(t.price || 0);
+        if (isDispatched) deptMap[key].dispatched += 1;
+        else deptMap[key].pending += 1;
       });
     });
     const departments = Object.values(deptMap).sort((a, b) => b.tests - a.tests);
@@ -1471,11 +1738,213 @@ export default function ClientLabPortal() {
       pendingDue,
       reportsReady,
       last7Days,
+      last12Months,
       maxCount,
+      maxIncome,
+      maxMonthCount,
       departments,
       totalB2BReceivable,
     };
   }, [patients, dashRange, todayStr, b2bPartners]);
+
+  const ownerSummary = useMemo(() => {
+    const active = patients.filter((p) => !p.is_cancelled);
+    let totalReferralAmount = 0;
+    let totalSelfAmount = 0;
+    let totalIncome = 0;
+    let totalCommission = 0;
+
+    const docMap: Record<string, { doctorName: string; patients: number; billed: number }> = {};
+
+    active.forEach((p) => {
+      const net = Number(p.net_payable || 0);
+      const doc = (p.referring_doctor || '').trim() || 'Self';
+      totalIncome += net;
+      if (doc.toLowerCase() === 'self') {
+        totalSelfAmount += net;
+      } else {
+        totalReferralAmount += net;
+        const pct = Number(doctorCommissions[doc] || 0);
+        totalCommission += (net * pct) / 100;
+      }
+
+      if (!docMap[doc]) docMap[doc] = { doctorName: doc, patients: 0, billed: 0 };
+      docMap[doc].patients += 1;
+      docMap[doc].billed += net;
+    });
+
+    const finalTotalIncome = Math.max(0, totalIncome - totalCommission - Number(otherExpenses || 0));
+
+    return {
+      totalReferralAmount,
+      totalSelfAmount,
+      totalIncome,
+      totalCommission,
+      finalTotalIncome,
+      doctors: Object.values(docMap).sort((a, b) => b.billed - a.billed),
+    };
+  }, [patients, doctorCommissions, otherExpenses]);
+
+  const ownerTimeSeries = useMemo(() => {
+    const baseDateStr = todayStr || '1970-01-01';
+    const baseDate = new Date(`${baseDateStr}T00:00:00`);
+    const active = patients.filter((p) => !p.is_cancelled);
+    const deleted = patients.filter((p) => Boolean(p.is_cancelled));
+
+    const inPeriod = (iso?: string) => {
+      if (!iso) return false;
+      const d = new Date(`${iso.split('T')[0]}T00:00:00`).getTime();
+      const diff = (baseDate.getTime() - d) / 86400000;
+      if (ownerGraphPeriod === 'today') return diff === 0;
+      if (ownerGraphPeriod === '7d') return diff >= 0 && diff <= 6;
+      if (ownerGraphPeriod === '30d') return diff >= 0 && diff <= 29;
+      return diff >= 0 && diff <= 364;
+    };
+
+    const bucketMap = new Map<string, { label: string; patients: number; income: number }>();
+    if (ownerGraphPeriod === '1y') {
+      for (let i = 11; i >= 0; i--) {
+        const dt = new Date(baseDate.getFullYear(), baseDate.getMonth() - i, 1);
+        const ym = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+        bucketMap.set(ym, {
+          label: dt.toLocaleDateString('en-US', { month: 'short' }),
+          patients: 0,
+          income: 0,
+        });
+      }
+    } else if (ownerGraphPeriod === '7d') {
+      for (let i = 6; i >= 0; i--) {
+        const dt = new Date(baseDate.getTime() - i * 86400000);
+        bucketMap.set(dt.toISOString().split('T')[0], {
+          label: dt.toLocaleDateString('en-US', { weekday: 'short' }),
+          patients: 0,
+          income: 0,
+        });
+      }
+    } else if (ownerGraphPeriod === 'today') {
+      bucketMap.set(baseDateStr, { label: 'Today', patients: 0, income: 0 });
+    }
+
+    for (const p of active.filter((x) => inPeriod(x.visit_date))) {
+      const iso = (p.visit_date || baseDateStr).split('T')[0];
+      const key =
+        ownerGraphPeriod === '1y'
+          ? iso.slice(0, 7)
+          : ownerGraphPeriod === '30d'
+          ? iso.slice(5)
+          : iso;
+      const cur = bucketMap.get(key) || { label: key, patients: 0, income: 0 };
+      cur.patients += 1;
+      cur.income += Number(p.paid_amount || 0);
+      bucketMap.set(key, cur);
+    }
+
+    const granMap = new Map<
+      string,
+      { period: string; revenue: number; referral: number; self: number; deletedCount: number }
+    >();
+    const toGran = (iso: string) => {
+      const clean = (iso || baseDateStr).split('T')[0];
+      if (ownerDetailGranularity === 'year') return clean.slice(0, 4);
+      if (ownerDetailGranularity === 'month') return clean.slice(0, 7);
+      return clean;
+    };
+
+    for (const p of active) {
+      const k = toGran(p.visit_date);
+      const row = granMap.get(k) || {
+        period: k,
+        revenue: 0,
+        referral: 0,
+        self: 0,
+        deletedCount: 0,
+      };
+      const net = Number(p.net_payable || 0);
+      row.revenue += Number(p.paid_amount || 0);
+      if (((p.referring_doctor || '').trim() || 'Self').toLowerCase() === 'self') row.self += net;
+      else row.referral += net;
+      granMap.set(k, row);
+    }
+
+    for (const p of deleted) {
+      const k = toGran(p.visit_date);
+      const row = granMap.get(k) || {
+        period: k,
+        revenue: 0,
+        referral: 0,
+        self: 0,
+        deletedCount: 0,
+      };
+      row.deletedCount += 1;
+      granMap.set(k, row);
+    }
+
+    const graphBars = Array.from(bucketMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([, v]) => v);
+    const granularityRows = Array.from(granMap.values()).sort((a, b) =>
+      b.period.localeCompare(a.period)
+    );
+
+    return {
+      graphBars,
+      maxPatients: Math.max(1, ...graphBars.map((b) => b.patients)),
+      maxIncome: Math.max(1, ...graphBars.map((b) => b.income)),
+      granularityRows,
+      maxGranRevenue: Math.max(1, ...granularityRows.map((r) => r.revenue)),
+      maxGranReferral: Math.max(1, ...granularityRows.map((r) => r.referral)),
+      maxGranDeleted: Math.max(1, ...granularityRows.map((r) => r.deletedCount)),
+    };
+  }, [patients, todayStr, ownerGraphPeriod, ownerDetailGranularity]);
+
+  const toggleOwnerGroup = (groupKey: string) => {
+    setCollapsedOwnerGroups((prev) => ({
+      ...prev,
+      [groupKey]: !(prev[groupKey] ?? true),
+    }));
+  };
+
+  const toOwnerPeriodKey = (iso?: string) => {
+    const clean = (iso || todayStr || getTodayIso()).split('T')[0];
+    if (ownerDetailGranularity === 'year') return clean.slice(0, 4);
+    if (ownerDetailGranularity === 'month') return clean.slice(0, 7);
+    return clean;
+  };
+
+  const groupedOwnerRevenue = useMemo(() => {
+    const map = new Map<string, PatientLabRecord[]>();
+    for (const p of patients) {
+      if (p.is_cancelled || Number(p.paid_amount || 0) <= 0) continue;
+      const key = toOwnerPeriodKey(p.visit_date);
+      const list = map.get(key) || [];
+      list.push(p);
+      map.set(key, list);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [patients, ownerDetailGranularity, todayStr]);
+
+  const groupedOwnerReferrals = useMemo(() => {
+    const map = new Map<string, PatientLabRecord[]>();
+    for (const p of patients) {
+      if (p.is_cancelled) continue;
+      const key = toOwnerPeriodKey(p.visit_date);
+      const list = map.get(key) || [];
+      list.push(p);
+      map.set(key, list);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [patients, ownerDetailGranularity, todayStr]);
+
+  const groupedOwnerAudit = useMemo(() => {
+    const map = new Map<string, PatientLabRecord[]>();
+    for (const p of deletedPatientsAudit) {
+      const key = toOwnerPeriodKey(p.visit_date);
+      const list = map.get(key) || [];
+      list.push(p);
+      map.set(key, list);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [deletedPatientsAudit, ownerDetailGranularity, todayStr]);
 
   function openUpgradeModal(targetTier: 'starter' | 'pro' | 'credits' = 'credits') {
     setRechargeTier(targetTier);
@@ -2309,7 +2778,7 @@ export default function ClientLabPortal() {
     setCancelReasonInput('');
     setStatusBanner({
       type: 'ok',
-      text: `Patient/Bill ${cancellingPatient.reg_no} deleted & logged in audit trail.`,
+      text: `Patient/Bill ${cancellingPatient.reg_no} deleted & logged in Owner Dashboard Audit.`,
     });
   }
 
@@ -2592,75 +3061,6 @@ export default function ClientLabPortal() {
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [archivedPatients, summaryMode]);
 
-  const referralRows = useMemo(() => {
-    const map: Record<
-      string,
-      {
-        monthKey: string;
-        doctorName: string;
-        patientCount: number;
-        totalBillAmount: number;
-      }
-    > = {};
-
-    patients
-      .filter((p) => !p.is_cancelled)
-      .forEach((p) => {
-        const monthKey = (p.visit_date || todayStr).slice(0, 7);
-        const doc = (p.referring_doctor || '').trim() || 'Self';
-        const key = `${monthKey}__${doc}`;
-
-        if (!map[key]) {
-          map[key] = {
-            monthKey,
-            doctorName: doc,
-            patientCount: 0,
-            totalBillAmount: 0,
-          };
-        }
-        map[key].patientCount += 1;
-        map[key].totalBillAmount += Number(p.net_payable || 0);
-      });
-
-    return Object.values(map).sort((a, b) => b.monthKey.localeCompare(a.monthKey));
-  }, [patients, todayStr]);
-
-  const monthlyIncomeSummary = useMemo(() => {
-    const monthMap: Record<
-      string,
-      {
-        month: string;
-        patientsCount: number;
-        billedTotal: number;
-        collectedTotal: number;
-        dueTotal: number;
-      }
-    > = {};
-
-    patients
-      .filter((p) => !p.is_cancelled)
-      .forEach((p) => {
-        const m = (p.visit_date || todayStr).slice(0, 7);
-        if (!monthMap[m]) {
-          monthMap[m] = {
-            month: m,
-            patientsCount: 0,
-            billedTotal: 0,
-            collectedTotal: 0,
-            dueTotal: 0,
-          };
-        }
-        monthMap[m].patientsCount += 1;
-        monthMap[m].billedTotal += Number(p.net_payable || 0);
-        monthMap[m].collectedTotal += Number(p.paid_amount || 0);
-        monthMap[m].dueTotal += Number(p.balance_due || 0);
-      });
-
-    return Object.values(monthMap)
-      .sort((a, b) => b.month.localeCompare(a.month))
-      .slice(0, 12);
-  }, [patients, todayStr]);
-
   function getPreviousPatientResults(
     current: PatientLabRecord
   ): Record<string, string> | undefined {
@@ -2683,65 +3083,56 @@ export default function ClientLabPortal() {
   }> = [
     {
       id: 'dashboard',
-      label: 'Dashboard Overview',
+      label: 'DASHBOARD OVERVIEW',
       action: () => {
-        setActiveTab('dashboard');
         setDrawerOpen(false);
+        setActiveTab('dashboard');
       },
       isSelected: activeTab === 'dashboard',
     },
     {
       id: 'enrollment',
-      label: 'Patient Enrollment',
+      label: 'PATIENT ENROLLMENT',
       action: () => {
-        setActiveTab('enrollment');
         setDrawerOpen(false);
+        setActiveTab('enrollment');
       },
       isSelected: activeTab === 'enrollment',
     },
     {
       id: 'today',
-      label: `Today's Summary (${todaysPatients.length})`,
+      label: `TODAY SUMMARY (${todaysPatients.length})`,
       action: () => {
-        setActiveTab('today');
         setDrawerOpen(false);
+        setActiveTab('today');
       },
       isSelected: activeTab === 'today',
     },
     {
       id: 'history',
-      label: 'Patient Summary Details',
+      label: 'PATIENT SUMMARY',
       action: () => {
-        setActiveTab('history');
         setDrawerOpen(false);
+        setActiveTab('history');
       },
       isSelected: activeTab === 'history',
     },
     {
-      id: 'referral_income',
-      label: 'Referral & Income',
-      action: () => {
-        setActiveTab('referral_income');
-        setDrawerOpen(false);
-      },
-      isSelected: activeTab === 'referral_income',
-    },
-    {
       id: 'add_panel',
-      label: 'Add Panel / Edit Price',
+      label: 'ADD PANEL / PRICE',
       action: () => {
-        setShowAddPanelModal(true);
         setDrawerOpen(false);
+        setTimeout(() => setShowAddPanelModal(true), 0);
       },
       isSelected: showAddPanelModal,
     },
     {
       id: 'branding',
-      label: 'Branding & Signatures',
+      label: 'BRANDING & SIGNS',
       action: () => {
+        setDrawerOpen(false);
         setSettingsSubView('branding');
         setActiveTab('settings');
-        setDrawerOpen(false);
       },
       isSelected: activeTab === 'settings' && settingsSubView === 'branding',
     },
@@ -2749,8 +3140,8 @@ export default function ClientLabPortal() {
       id: 'b2b',
       label:
         planTier === 'pro' && !isSubscriptionExpired
-          ? 'B2B Registration & Ledger'
-          : '🔒 B2B (Pro Only)',
+          ? 'B2B LEDGER'
+          : '🔒 B2B (PRO ONLY)',
       action: () => {
         setDrawerOpen(false);
         if (planTier === 'pro' && !isSubscriptionExpired) {
@@ -2763,10 +3154,10 @@ export default function ClientLabPortal() {
     },
     {
       id: 'subscription',
-      label: 'Subscription',
+      label: 'SUBSCRIPTION',
       action: () => {
-        setActiveTab('subscription');
         setDrawerOpen(false);
+        setActiveTab('subscription');
       },
       isSelected: activeTab === 'subscription',
     },
@@ -2813,7 +3204,7 @@ export default function ClientLabPortal() {
         )}
 
         <header className="bg-slate-900/95 border border-blue-900/60 rounded-2xl px-4 py-3 space-y-2.5 shadow-xl">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-lg md:text-xl font-extrabold text-white tracking-tight truncate">
@@ -2828,23 +3219,38 @@ export default function ClientLabPortal() {
               </p>
             </div>
 
-            <div className="flex items-center flex-nowrap gap-2 shrink-0 ml-auto">
-              <span
-                className={`px-2.5 py-1 rounded-full text-[11px] font-bold border whitespace-nowrap ${
-                  liveSyncStatus === 'live'
-                    ? 'bg-emerald-950 border-emerald-500/70 text-emerald-300'
-                    : 'bg-amber-950 border-amber-500/70 text-amber-200'
-                }`}
-              >
-                {liveSyncStatus === 'live' ? '● Live Sync' : '◌ Syncing'}
-              </span>
+            <div className="flex flex-col items-end gap-1.5 shrink-0 ml-auto">
+              <div className="flex items-center flex-nowrap gap-2">
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border whitespace-nowrap ${
+                    liveSyncStatus === 'live'
+                      ? 'bg-emerald-950 border-emerald-500/70 text-emerald-300'
+                      : 'bg-amber-950 border-amber-500/70 text-amber-200'
+                  }`}
+                >
+                  {liveSyncStatus === 'live' ? '● Live Sync' : '◌ Syncing'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowBillCalcModal(true)}
+                  style={SKY_RED_GRADIENT_BTN_STYLE}
+                  className="px-4 py-2 rounded-xl font-extrabold text-xs text-white whitespace-nowrap transition-transform hover:scale-[1.03]"
+                >
+                  Bill Calculate
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setShowBillCalcModal(true)}
-                style={SKY_RED_GRADIENT_BTN_STYLE}
-                className="px-4 py-2 rounded-xl font-extrabold text-xs text-white whitespace-nowrap transition-transform hover:scale-[1.03]"
+                onClick={handleOpenOwnerDashboardClick}
+                style={
+                  activeTab === 'owner_dashboard'
+                    ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                    : GREEN_BLACK_RADIANT_STYLE
+                }
+                className="px-4 py-1.5 rounded-xl font-black text-[11px] uppercase tracking-wider text-emerald-200 whitespace-nowrap transition-transform hover:scale-[1.03]"
               >
-                Bill Calculate
+                🔒 OWNER DASHBOARD
               </button>
             </div>
           </div>
@@ -2853,8 +3259,8 @@ export default function ClientLabPortal() {
             <button
               type="button"
               onClick={() => setDrawerOpen((prev) => !prev)}
-              style={drawerOpen ? BLUE_BLACK_RADIANT_ACTIVE_STYLE : BLUE_BLACK_RADIANT_STYLE}
-              className="px-3 py-1.5 rounded-lg text-xs font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
+              style={MENU_DARK_BTN_STYLE}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-black uppercase tracking-wide text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
               aria-label="Toggle Navigation Menu"
             >
               ☰ Menu
@@ -2892,7 +3298,7 @@ export default function ClientLabPortal() {
               style={BLUE_BLACK_RADIANT_STYLE}
               className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
             >
-              🖥 Devices (1)
+              🖥 Devices ({connectedDevices.length})
             </button>
 
             <button
@@ -2921,11 +3327,11 @@ export default function ClientLabPortal() {
         {drawerOpen && (
           <div className="fixed inset-0 z-50 flex">
             <div className="fixed inset-0 bg-black/65" onClick={() => setDrawerOpen(false)} />
-            <aside className="relative z-10 w-60 max-w-[82vw] h-full bg-slate-950 border-r border-blue-900/70 p-3 flex flex-col justify-between shadow-2xl">
-              <div className="space-y-2 overflow-y-auto pr-1">
+            <aside className="relative z-10 w-64 max-w-[82vw] h-full bg-slate-950 border-r border-blue-900/70 p-4 flex flex-col justify-between shadow-2xl">
+              <div className="space-y-3 overflow-y-auto pr-1">
                 <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                  <span className="text-xs font-extrabold tracking-wide text-blue-300 uppercase">
-                    Lab Navigation
+                  <span className="text-xs font-black tracking-widest text-blue-300 uppercase">
+                    LAB NAVIGATION
                   </span>
                   <button
                     type="button"
@@ -2936,7 +3342,7 @@ export default function ClientLabPortal() {
                   </button>
                 </div>
 
-                <div className="flex flex-col gap-1.5 pt-1">
+                <div className="flex flex-col gap-3 pt-1">
                   {navItems.map((tab) => (
                     <button
                       key={tab.id}
@@ -2947,7 +3353,7 @@ export default function ClientLabPortal() {
                           ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
                           : BLUE_BLACK_RADIANT_STYLE
                       }
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-white truncate transition-transform hover:scale-[1.02]"
+                      className="w-[92%] mx-auto text-left px-3 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider text-white truncate transition-transform hover:scale-[1.04]"
                     >
                       {tab.label}
                     </button>
@@ -2955,22 +3361,19 @@ export default function ClientLabPortal() {
                 </div>
               </div>
 
-              <div className="pt-2 mt-2 border-t border-slate-800">
+              <div className="pt-3 mt-2 border-t border-slate-800">
                 <button
                   type="button"
                   onClick={() => {
+                    setDrawerOpen(false);
                     setSettingsSubView('profile');
                     setActiveTab('settings');
-                    setDrawerOpen(false);
                   }}
-                  className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-bold border transition-colors ${
-                    activeTab === 'settings' && settingsSubView === 'profile'
-                      ? 'bg-slate-600 border-slate-400 text-white'
-                      : 'bg-slate-700/90 border-slate-600 text-slate-200 hover:bg-slate-600'
-                  }`}
+                  style={COLORFUL_SETTINGS_BTN_STYLE}
+                  className="w-[92%] mx-auto flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider text-white transition-transform hover:scale-[1.03]"
                 >
-                  <span className="text-red-500 text-sm leading-none">⚙</span>
-                  <span>Settings</span>
+                  <span className="text-white text-sm leading-none">⚙</span>
+                  <span>SETTINGS</span>
                 </button>
               </div>
             </aside>
@@ -3072,20 +3475,13 @@ export default function ClientLabPortal() {
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
                       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
                         <div className="text-xs text-slate-400">Total Patients</div>
                         <div className="text-2xl font-extrabold text-white mt-1">
                           {dashboardStats.totalPatients}
                         </div>
                         <div className="text-[11px] text-blue-300 mt-0.5">In selected period</div>
-                      </div>
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
-                        <div className="text-xs text-slate-400">Revenue Collected</div>
-                        <div className="text-2xl font-extrabold text-emerald-300 mt-1">
-                          ₹{dashboardStats.revenueCollected.toLocaleString('en-IN')}
-                        </div>
-                        <div className="text-[11px] text-emerald-400/80 mt-0.5">Paid amount</div>
                       </div>
                       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
                         <div className="text-xs text-slate-400">Pending Due</div>
@@ -3105,34 +3501,64 @@ export default function ClientLabPortal() {
 
                     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                       <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4">
-                        <div>
-                          <h2 className="text-sm font-bold text-white">Daily Patient Volume</h2>
-                          <p className="text-xs text-slate-400">Last 7 days enrolled patients</p>
-                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <h2 className="text-sm font-bold text-white">Daily Patient Volume</h2>
+                            <p className="text-xs text-slate-400">Last 7 days enrolled patients</p>
+                            <div className="flex items-end justify-between gap-2 h-40 pt-4">
+                              {dashboardStats.last7Days.map((day) => {
+                                const pct = Math.max(
+                                  8,
+                                  Math.round((day.count / dashboardStats.maxCount) * 100)
+                                );
+                                return (
+                                  <div
+                                    key={day.iso}
+                                    className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end"
+                                  >
+                                    <span className="text-[11px] font-bold text-slate-200">
+                                      {day.count}
+                                    </span>
+                                    <div
+                                      className="w-full max-w-[38px] rounded-t-lg bg-gradient-to-t from-blue-700 to-sky-400 transition-all"
+                                      style={{ height: `${day.count === 0 ? 4 : pct}%` }}
+                                      title={`${day.iso}: ${day.count} patients`}
+                                    />
+                                    <span className="text-[11px] text-slate-400">{day.label}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
 
-                        <div className="flex items-end justify-between gap-2 h-44 pt-4">
-                          {dashboardStats.last7Days.map((day) => {
-                            const pct = Math.max(
-                              8,
-                              Math.round((day.count / dashboardStats.maxCount) * 100)
-                            );
-                            return (
-                              <div
-                                key={day.iso}
-                                className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end"
-                              >
-                                <span className="text-[11px] font-bold text-slate-200">
-                                  {day.count}
-                                </span>
-                                <div
-                                  className="w-full max-w-[44px] rounded-t-lg bg-gradient-to-t from-blue-700 to-sky-400 transition-all"
-                                  style={{ height: `${day.count === 0 ? 4 : pct}%` }}
-                                  title={`${day.iso}: ${day.count} patients`}
-                                />
-                                <span className="text-[11px] text-slate-400">{day.label}</span>
-                              </div>
-                            );
-                          })}
+                          <div>
+                            <h2 className="text-sm font-bold text-white">Monthly Patient Trend</h2>
+                            <p className="text-xs text-slate-400">Last 12 months enrolled patients</p>
+                            <div className="flex items-end justify-between gap-1 h-40 pt-4 overflow-x-auto">
+                              {dashboardStats.last12Months.map((m) => {
+                                const pct = Math.max(
+                                  8,
+                                  Math.round((m.count / dashboardStats.maxMonthCount) * 100)
+                                );
+                                return (
+                                  <div
+                                    key={m.label}
+                                    className="min-w-[28px] flex-1 flex flex-col items-center gap-1 h-full justify-end"
+                                  >
+                                    <span className="text-[10px] font-bold text-emerald-300">
+                                      {m.count}
+                                    </span>
+                                    <div
+                                      className="w-full max-w-[26px] rounded-t-lg bg-gradient-to-t from-emerald-700 to-emerald-400 transition-all"
+                                      style={{ height: `${m.count === 0 ? 4 : pct}%` }}
+                                      title={`${m.label}: ${m.count} patients`}
+                                    />
+                                    <span className="text-[10px] text-slate-400">{m.label}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
                         </div>
                       </div>
 
@@ -3209,7 +3635,7 @@ export default function ClientLabPortal() {
                       <div>
                         <h2 className="text-sm font-bold text-white">Department Breakdown</h2>
                         <p className="text-xs text-slate-400">
-                          Tests billed and revenue by department
+                          Tests count and report dispatch status by department
                         </p>
                       </div>
 
@@ -3224,26 +3650,798 @@ export default function ClientLabPortal() {
                               <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
                                 <th className="py-2 px-3">Department</th>
                                 <th className="py-2 px-3">Tests Count</th>
-                                <th className="py-2 px-3 text-right">Revenue (₹)</th>
+                                <th className="py-2 px-3 text-right">Report Dispatched</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/70">
-                              {dashboardStats.departments.map((d) => (
-                                <tr key={d.dept} className="hover:bg-slate-800/40">
-                                  <td className="py-2.5 px-3 font-medium text-slate-200">
-                                    {d.dept}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-slate-300">{d.tests}</td>
-                                  <td className="py-2.5 px-3 text-right font-semibold text-emerald-300">
-                                    ₹{d.revenue.toLocaleString('en-IN')}
-                                  </td>
-                                </tr>
-                              ))}
+                              {dashboardStats.departments.map((d) => {
+                                const allDone = d.pending === 0 && d.tests > 0;
+                                return (
+                                  <tr key={d.dept} className="hover:bg-slate-800/40">
+                                    <td className="py-2.5 px-3 font-medium text-slate-200">
+                                      {d.dept}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-slate-300">{d.tests}</td>
+                                    <td className="py-2.5 px-3 text-right">
+                                      <span
+                                        className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                                          allDone
+                                            ? 'bg-emerald-950/90 border-emerald-500/70 text-emerald-300'
+                                            : 'bg-amber-950/90 border-amber-500/70 text-amber-200'
+                                        }`}
+                                      >
+                                        {allDone
+                                          ? `Dispatched (${d.dispatched}/${d.tests})`
+                                          : `Pending (${d.dispatched}/${d.tests})`}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>
                       )}
                     </div>
+                  </div>
+                )}
+
+                {activeTab === 'owner_dashboard' && (
+                  <div className="space-y-5">
+                    <div className="rounded-2xl border border-emerald-500/60 bg-slate-900/95 p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-lg font-black uppercase tracking-wide text-emerald-300">
+                          Owner Dashboard (Executive Vault)
+                        </h2>
+                        <p className="text-xs text-slate-400">
+                          Private financial overview, graphs, referral commissions &amp; deleted patient audit.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOwnerUnlocked(false);
+                          setActiveTab('dashboard');
+                        }}
+                        style={RED_BLACK_RADIANT_BTN_STYLE}
+                        className="px-4 py-2 rounded-xl text-xs font-black uppercase text-white"
+                      >
+                        Exit to Lab
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {(
+                        [
+                          ['overview', 'OVERVIEW & GRAPHS'],
+                          ['revenue', 'REVENUE COLLECTED LIST'],
+                          ['referrals', 'REFERRAL & COMMISSION'],
+                          ['audit', `DELETED AUDIT (${deletedPatientsAudit.length})`],
+                          ['passcode', 'PASSCODE SETTINGS'],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setOwnerSubTab(id)}
+                          style={
+                            ownerSubTab === id
+                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                              : GREEN_BLACK_RADIANT_STYLE
+                          }
+                          className="px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider text-white"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {ownerSubTab === 'overview' && (
+                      <div className="space-y-4">
+                        <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                            <p className="text-[11px] text-slate-400 uppercase">Total Referral</p>
+                            <p className="text-xl font-black text-sky-300 mt-1">
+                              ₹{ownerSummary.totalReferralAmount.toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                            <p className="text-[11px] text-slate-400 uppercase">Self</p>
+                            <p className="text-xl font-black text-indigo-300 mt-1">
+                              ₹{ownerSummary.totalSelfAmount.toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                            <p className="text-[11px] text-slate-400 uppercase">Total Income</p>
+                            <p className="text-xl font-black text-white mt-1">
+                              ₹{ownerSummary.totalIncome.toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                            <p className="text-[11px] text-slate-400 uppercase">Commission</p>
+                            <p className="text-xl font-black text-amber-300 mt-1">
+                              ₹{Math.round(ownerSummary.totalCommission).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                            <p className="text-[11px] text-slate-400 uppercase">Other Expenses</p>
+                            <input
+                              type="number"
+                              min={0}
+                              value={otherExpenses}
+                              onChange={(e) => {
+                                const val = Math.max(0, Number(e.target.value) || 0);
+                                setOtherExpenses(val);
+                                safeSetLocalStorage(
+                                  tenantKey('drn_other_expenses_v1', storageScopeId),
+                                  String(val)
+                                );
+                              }}
+                              className="mt-1 w-full rounded bg-slate-950 border border-slate-700 px-2 py-1 text-sm font-black text-red-300"
+                            />
+                          </div>
+                          <div className="rounded-2xl border border-emerald-500/60 bg-emerald-950/30 p-4">
+                            <p className="text-[11px] text-emerald-300 uppercase font-bold">
+                              Final Total Income
+                            </p>
+                            <p className="text-xl font-black text-emerald-300 mt-1">
+                              ₹{Math.round(ownerSummary.finalTotalIncome).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-bold uppercase text-slate-300">
+                            Graph Range:
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(
+                              [
+                                ['today', 'Today'],
+                                ['7d', '7 Days'],
+                                ['30d', '1 Month'],
+                                ['1y', '1 Year'],
+                              ] as const
+                            ).map(([id, label]) => (
+                              <button
+                                key={id}
+                                type="button"
+                                onClick={() => setOwnerGraphPeriod(id)}
+                                style={
+                                  ownerGraphPeriod === id
+                                    ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                                    : GREEN_BLACK_RADIANT_STYLE
+                                }
+                                className="px-3 py-1 rounded-lg text-xs font-black text-white"
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+                            <h3 className="text-sm font-bold text-white">
+                              Patient Visited Graph 📈
+                            </h3>
+                            <div className="flex items-end justify-between gap-1.5 h-[165px] pt-5 pb-2 border-b border-slate-800 overflow-x-auto">
+                              {ownerTimeSeries.graphBars.map((b, i) => {
+                                const px =
+                                  b.patients === 0
+                                    ? 6
+                                    : Math.max(
+                                        20,
+                                        Math.round((b.patients / ownerTimeSeries.maxPatients) * 115)
+                                      );
+                                return (
+                                  <div
+                                    key={`own-pat-${b.label}-${i}`}
+                                    className="min-w-[36px] flex-1 flex flex-col items-center gap-1 justify-end"
+                                  >
+                                    <span className="text-[10px] font-bold text-cyan-200 whitespace-nowrap">
+                                      {b.patients}
+                                    </span>
+                                    <div
+                                      className="w-6 rounded-t-md bg-gradient-to-t from-blue-700 to-cyan-400"
+                                      style={{ height: `${px}px` }}
+                                    />
+                                    <span className="text-[10px] text-slate-400 truncate w-full text-center">
+                                      {b.label}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+                            <h3 className="text-sm font-bold text-white">Income Graph ₹</h3>
+                            <div className="flex items-end justify-between gap-1.5 h-[165px] pt-5 pb-2 border-b border-slate-800 overflow-x-auto">
+                              {ownerTimeSeries.graphBars.map((b, i) => {
+                                const px =
+                                  b.income === 0
+                                    ? 6
+                                    : Math.max(
+                                        20,
+                                        Math.round((b.income / ownerTimeSeries.maxIncome) * 115)
+                                      );
+                                return (
+                                  <div
+                                    key={`own-inc-${b.label}-${i}`}
+                                    className="min-w-[40px] flex-1 flex flex-col items-center gap-1 justify-end"
+                                  >
+                                    <span className="text-[10px] font-bold text-emerald-300 whitespace-nowrap">
+                                      ₹{b.income}
+                                    </span>
+                                    <div
+                                      className="w-6 rounded-t-md bg-gradient-to-t from-emerald-700 to-emerald-400"
+                                      style={{ height: `${px}px` }}
+                                    />
+                                    <span className="text-[10px] text-slate-400 truncate w-full text-center">
+                                      {b.label}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {ownerSubTab === 'revenue' && (
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-sm font-bold text-white">Revenue Collected List</h3>
+                            <p className="text-[11px] text-slate-400">
+                              Click any {ownerDetailGranularity}-wise header to open or hide its entries.
+                            </p>
+                          </div>
+                          <div className="flex gap-1.5">
+                            {(
+                              [
+                                ['day', 'Date-Wise'],
+                                ['month', 'Month-Wise'],
+                                ['year', 'Year-Wise'],
+                              ] as const
+                            ).map(([g, lbl]) => (
+                              <button
+                                key={g}
+                                type="button"
+                                onClick={() => setOwnerDetailGranularity(g)}
+                                style={
+                                  ownerDetailGranularity === g
+                                    ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                                    : GREEN_BLACK_RADIANT_STYLE
+                                }
+                                className="px-3 py-1 rounded-lg text-xs font-black text-white"
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex items-end gap-2 h-[135px] pt-5 pb-2 border-b border-slate-800 overflow-x-auto">
+                          {ownerTimeSeries.granularityRows
+                            .slice(0, 12)
+                            .reverse()
+                            .map((r) => {
+                              const px =
+                                r.revenue === 0
+                                  ? 6
+                                  : Math.max(
+                                      20,
+                                      Math.round(
+                                        (r.revenue / ownerTimeSeries.maxGranRevenue) * 95
+                                      )
+                                    );
+                              return (
+                                <div
+                                  key={`rev-bar-${r.period}`}
+                                  className="min-w-[54px] flex-1 flex flex-col items-center gap-1 justify-end"
+                                >
+                                  <span className="text-[10px] font-bold text-emerald-300">
+                                    ₹{Math.round(r.revenue)}
+                                  </span>
+                                  <div
+                                    className="w-7 rounded-t-md bg-gradient-to-t from-emerald-700 to-emerald-400"
+                                    style={{ height: `${px}px` }}
+                                  />
+                                  <span className="text-[9px] text-slate-400">{r.period}</span>
+                                </div>
+                              );
+                            })}
+                        </div>
+
+                        {groupedOwnerRevenue.length === 0 ? (
+                          <p className="text-xs text-slate-400">No revenue records found.</p>
+                        ) : (
+                          <div className="max-h-[420px] overflow-y-auto space-y-3 pr-1">
+                            {groupedOwnerRevenue.map(([periodKey, items]) => {
+                              const groupKey = `rev-${periodKey}`;
+                              const isCollapsed = collapsedOwnerGroups[groupKey] ?? true;
+                              const periodTotal = items.reduce(
+                                (sum, p) => sum + Number(p.paid_amount || 0),
+                                0
+                              );
+                              return (
+                                <div
+                                  key={groupKey}
+                                  className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleOwnerGroup(groupKey)}
+                                    className="w-full px-4 py-3 bg-slate-900/95 hover:bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-3 text-left"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <span className="text-xs font-black text-emerald-400">
+                                        {isCollapsed ? '▶' : '▼'}
+                                      </span>
+                                      <span className="font-mono text-sm font-extrabold text-white">
+                                        {periodKey}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-950 border border-blue-700 text-blue-200">
+                                        {items.length} {items.length === 1 ? 'bill' : 'bills'}
+                                      </span>
+                                    </div>
+                                    <span className="text-xs font-bold text-emerald-300">
+                                      Total: ₹{periodTotal.toLocaleString('en-IN')}
+                                    </span>
+                                  </button>
+
+                                  {!isCollapsed && (
+                                    <div className="overflow-x-auto">
+                                      <table className="w-full text-left text-xs border-collapse">
+                                        <thead>
+                                          <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
+                                            <th className="py-2 px-3">Date</th>
+                                            <th className="py-2 px-3">Reg No</th>
+                                            <th className="py-2 px-3">Patient</th>
+                                            <th className="py-2 px-3">Mode</th>
+                                            <th className="py-2 px-3 text-right">Paid (₹)</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-800/80">
+                                          {items.map((p) => (
+                                            <tr key={`rev-${p.id}`}>
+                                              <td className="py-2 px-3 text-slate-400">
+                                                {p.visit_date}
+                                              </td>
+                                              <td className="py-2 px-3 font-mono text-blue-300">
+                                                {p.reg_no}
+                                              </td>
+                                              <td className="py-2 px-3 font-medium text-white">
+                                                {p.title} {p.patient_name}
+                                              </td>
+                                              <td className="py-2 px-3 text-slate-300">
+                                                {p.payment_mode}
+                                              </td>
+                                              <td className="py-2 px-3 text-right font-bold text-emerald-300">
+                                                ₹{Number(p.paid_amount || 0).toLocaleString('en-IN')}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {ownerSubTab === 'referrals' && (
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-sm font-bold text-white">
+                              Referral &amp; Income — Doctor Commission
+                            </h3>
+                            <p className="text-[11px] text-slate-400">
+                              Click any {ownerDetailGranularity}-wise header to open or hide doctor breakdown.
+                            </p>
+                          </div>
+                          <div className="flex gap-1.5">
+                            {(
+                              [
+                                ['day', 'Date-Wise'],
+                                ['month', 'Month-Wise'],
+                                ['year', 'Year-Wise'],
+                              ] as const
+                            ).map(([g, lbl]) => (
+                              <button
+                                key={g}
+                                type="button"
+                                onClick={() => setOwnerDetailGranularity(g)}
+                                style={
+                                  ownerDetailGranularity === g
+                                    ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                                    : GREEN_BLACK_RADIANT_STYLE
+                                }
+                                className="px-3 py-1 rounded-lg text-xs font-black text-white"
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex items-end gap-2 h-[135px] pt-5 pb-2 border-b border-slate-800 overflow-x-auto">
+                          {ownerTimeSeries.granularityRows
+                            .slice(0, 12)
+                            .reverse()
+                            .map((r) => {
+                              const px =
+                                r.referral === 0
+                                  ? 6
+                                  : Math.max(
+                                      20,
+                                      Math.round(
+                                        (r.referral / ownerTimeSeries.maxGranReferral) * 95
+                                      )
+                                    );
+                              return (
+                                <div
+                                  key={`ref-bar-${r.period}`}
+                                  className="min-w-[54px] flex-1 flex flex-col items-center gap-1 justify-end"
+                                >
+                                  <span className="text-[10px] font-bold text-sky-300">
+                                    ₹{Math.round(r.referral)}
+                                  </span>
+                                  <div
+                                    className="w-7 rounded-t-md bg-gradient-to-t from-indigo-700 to-sky-400"
+                                    style={{ height: `${px}px` }}
+                                  />
+                                  <span className="text-[9px] text-slate-400">{r.period}</span>
+                                </div>
+                              );
+                            })}
+                        </div>
+
+                        {groupedOwnerReferrals.length === 0 ? (
+                          <p className="text-xs text-slate-400">No referral records found.</p>
+                        ) : (
+                          <div className="max-h-[420px] overflow-y-auto space-y-3 pr-1">
+                            {groupedOwnerReferrals.map(([periodKey, items]) => {
+                              const groupKey = `ref-${periodKey}`;
+                              const isCollapsed = collapsedOwnerGroups[groupKey] ?? true;
+
+                              const docMap: Record<
+                                string,
+                                { doctorName: string; patients: number; billed: number }
+                              > = {};
+                              let periodBilled = 0;
+                              for (const p of items) {
+                                const net = Number(p.net_payable || 0);
+                                const doc = (p.referring_doctor || '').trim() || 'Self';
+                                periodBilled += net;
+                                if (!docMap[doc]) {
+                                  docMap[doc] = { doctorName: doc, patients: 0, billed: 0 };
+                                }
+                                docMap[doc].patients += 1;
+                                docMap[doc].billed += net;
+                              }
+                              const periodDoctors = Object.values(docMap).sort(
+                                (a, b) => b.billed - a.billed
+                              );
+
+                              return (
+                                <div
+                                  key={groupKey}
+                                  className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleOwnerGroup(groupKey)}
+                                    className="w-full px-4 py-3 bg-slate-900/95 hover:bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-3 text-left"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <span className="text-xs font-black text-emerald-400">
+                                        {isCollapsed ? '▶' : '▼'}
+                                      </span>
+                                      <span className="font-mono text-sm font-extrabold text-white">
+                                        {periodKey}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-950 border border-blue-700 text-blue-200">
+                                        {periodDoctors.length}{' '}
+                                        {periodDoctors.length === 1 ? 'doctor' : 'doctors'}
+                                      </span>
+                                    </div>
+                                    <span className="text-xs font-bold text-sky-300">
+                                      Total: ₹{periodBilled.toLocaleString('en-IN')}
+                                    </span>
+                                  </button>
+
+                                  {!isCollapsed && (
+                                    <div className="overflow-x-auto">
+                                      <table className="w-full text-left text-xs border-collapse">
+                                        <thead>
+                                          <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
+                                            <th className="py-2 px-3">Doctor</th>
+                                            <th className="py-2 px-3">Patients</th>
+                                            <th className="py-2 px-3">Total Billed</th>
+                                            <th className="py-2 px-3">Commission %</th>
+                                            <th className="py-2 px-3 text-right">Commission (₹)</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-800/80">
+                                          {periodDoctors.map((d) => {
+                                            const isSelf = d.doctorName.toLowerCase() === 'self';
+                                            const pct = isSelf
+                                              ? 0
+                                              : Number(doctorCommissions[d.doctorName] || 0);
+                                            const commAmt = (d.billed * pct) / 100;
+                                            return (
+                                              <tr key={`${groupKey}-${d.doctorName}`}>
+                                                <td className="py-2 px-3 font-bold text-white">
+                                                  {d.doctorName}
+                                                </td>
+                                                <td className="py-2 px-3">{d.patients}</td>
+                                                <td className="py-2 px-3 text-sky-300">
+                                                  ₹{d.billed.toLocaleString('en-IN')}
+                                                </td>
+                                                <td className="py-2 px-3">
+                                                  {isSelf ? (
+                                                    <span className="text-slate-500">—</span>
+                                                  ) : (
+                                                    <input
+                                                      type="number"
+                                                      min={0}
+                                                      max={100}
+                                                      value={pct}
+                                                      onChange={(e) => {
+                                                        const next = {
+                                                          ...doctorCommissions,
+                                                          [d.doctorName]: Math.max(
+                                                            0,
+                                                            Math.min(100, Number(e.target.value) || 0)
+                                                          ),
+                                                        };
+                                                        setDoctorCommissions(next);
+                                                        safeSetLocalStorage(
+                                                          tenantKey(
+                                                            'drn_doctor_commissions_v1',
+                                                            storageScopeId
+                                                          ),
+                                                          JSON.stringify(next)
+                                                        );
+                                                      }}
+                                                      className="w-20 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white"
+                                                    />
+                                                  )}
+                                                </td>
+                                                <td className="py-2 px-3 text-right font-bold text-amber-300">
+                                                  ₹{Math.round(commAmt).toLocaleString('en-IN')}
+                                                </td>
+                                              </tr>
+                                            );
+                                          })}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {ownerSubTab === 'audit' && (
+                      <div className="rounded-2xl border border-red-500/40 bg-slate-900 p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-sm font-bold text-red-300 uppercase">
+                              Deleted Patient Audit Log ({deletedPatientsAudit.length})
+                            </h3>
+                            <p className="text-[11px] text-slate-400">
+                              Click any {ownerDetailGranularity}-wise header to open or hide deleted records.
+                            </p>
+                          </div>
+                          <div className="flex gap-1.5">
+                            {(
+                              [
+                                ['day', 'Date-Wise'],
+                                ['month', 'Month-Wise'],
+                                ['year', 'Year-Wise'],
+                              ] as const
+                            ).map(([g, lbl]) => (
+                              <button
+                                key={g}
+                                type="button"
+                                onClick={() => setOwnerDetailGranularity(g)}
+                                style={
+                                  ownerDetailGranularity === g
+                                    ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
+                                    : GREEN_BLACK_RADIANT_STYLE
+                                }
+                                className="px-3 py-1 rounded-lg text-xs font-black text-white"
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex items-end gap-2 h-[135px] pt-5 pb-2 border-b border-slate-800 overflow-x-auto">
+                          {ownerTimeSeries.granularityRows
+                            .slice(0, 12)
+                            .reverse()
+                            .map((r) => {
+                              const px =
+                                r.deletedCount === 0
+                                  ? 6
+                                  : Math.max(
+                                      20,
+                                      Math.round(
+                                        (r.deletedCount / ownerTimeSeries.maxGranDeleted) * 95
+                                      )
+                                    );
+                              return (
+                                <div
+                                  key={`aud-bar-${r.period}`}
+                                  className="min-w-[54px] flex-1 flex flex-col items-center gap-1 justify-end"
+                                >
+                                  <span className="text-[10px] font-bold text-rose-300">
+                                    {r.deletedCount}
+                                  </span>
+                                  <div
+                                    className="w-7 rounded-t-md bg-gradient-to-t from-red-800 to-rose-400"
+                                    style={{ height: `${px}px` }}
+                                  />
+                                  <span className="text-[9px] text-slate-400">{r.period}</span>
+                                </div>
+                              );
+                            })}
+                        </div>
+
+                        {groupedOwnerAudit.length === 0 ? (
+                          <p className="text-xs text-slate-400">No deleted patients recorded.</p>
+                        ) : (
+                          <div className="max-h-[420px] overflow-y-auto space-y-3 pr-1">
+                            {groupedOwnerAudit.map(([periodKey, items]) => {
+                              const groupKey = `aud-${periodKey}`;
+                              const isCollapsed = collapsedOwnerGroups[groupKey] ?? true;
+                              const periodAmount = items.reduce(
+                                (sum, p) => sum + Number(p.net_payable || 0),
+                                0
+                              );
+                              return (
+                                <div
+                                  key={groupKey}
+                                  className="rounded-2xl border border-red-500/30 bg-slate-950/80 overflow-hidden"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleOwnerGroup(groupKey)}
+                                    className="w-full px-4 py-3 bg-slate-900/95 hover:bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-3 text-left"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <span className="text-xs font-black text-rose-400">
+                                        {isCollapsed ? '▶' : '▼'}
+                                      </span>
+                                      <span className="font-mono text-sm font-extrabold text-white">
+                                        {periodKey}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-950 border border-red-700 text-red-200">
+                                        {items.length} {items.length === 1 ? 'record' : 'records'}
+                                      </span>
+                                    </div>
+                                    <span className="text-xs font-bold text-amber-300">
+                                      Total: ₹{periodAmount.toLocaleString('en-IN')}
+                                    </span>
+                                  </button>
+
+                                  {!isCollapsed && (
+                                    <div className="overflow-x-auto">
+                                      <table className="w-full text-left text-xs border-collapse">
+                                        <thead>
+                                          <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
+                                            <th className="py-2 px-3">Patient Name</th>
+                                            <th className="py-2 px-3">Age</th>
+                                            <th className="py-2 px-3">Amount</th>
+                                            <th className="py-2 px-3">Reason for Delete</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-800/80">
+                                          {items.map((p) => (
+                                            <tr key={`aud-${p.id}`}>
+                                              <td className="py-2.5 px-3 font-bold text-white">
+                                                {p.title} {p.patient_name}{' '}
+                                                <span className="text-slate-400 font-normal">
+                                                  ({p.reg_no})
+                                                </span>
+                                              </td>
+                                              <td className="py-2.5 px-3 text-slate-300">
+                                                {p.age} {p.age_unit}
+                                              </td>
+                                              <td className="py-2.5 px-3 text-amber-300">
+                                                ₹{Number(p.net_payable || 0).toLocaleString('en-IN')}
+                                              </td>
+                                              <td className="py-2.5 px-3 text-red-300 font-medium">
+                                                {p.cancel_reason || 'No reason provided'}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {ownerSubTab === 'passcode' && (
+                      <form
+                        onSubmit={handleUpdateOwnerPasscode}
+                        className="max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3"
+                      >
+                        <h3 className="text-sm font-bold text-white uppercase">
+                          Change 6-Digit Owner Passcode
+                        </h3>
+                        <input
+                          type="password"
+                          maxLength={6}
+                          required
+                          value={oldPasscodeInput}
+                          onChange={(e) => setOldPasscodeInput(e.target.value.replace(/\D/g, ''))}
+                          placeholder="Old 6-digit passcode"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        <input
+                          type="password"
+                          maxLength={6}
+                          required
+                          value={newOwnerPasscodeInput}
+                          onChange={(e) =>
+                            setNewOwnerPasscodeInput(e.target.value.replace(/\D/g, ''))
+                          }
+                          placeholder="New / Reset 6-digit passcode"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        <input
+                          type="password"
+                          maxLength={6}
+                          required
+                          value={confirmOwnerPasscodeInput}
+                          onChange={(e) =>
+                            setConfirmOwnerPasscodeInput(e.target.value.replace(/\D/g, ''))
+                          }
+                          placeholder="Confirm 6-digit passcode"
+                          className={INPUT_FIELD_CLASS}
+                        />
+                        {passcodeChangeMsg && (
+                          <p
+                            className={`text-xs font-bold ${
+                              passcodeChangeMsg.startsWith('Success')
+                                ? 'text-emerald-300'
+                                : 'text-red-300'
+                            }`}
+                          >
+                            {passcodeChangeMsg}
+                          </p>
+                        )}
+                        <button
+                          type="submit"
+                          style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                          className="w-full py-2.5 rounded-xl text-xs font-black uppercase text-white"
+                        >
+                          Create / Update Passcode
+                        </button>
+                      </form>
+                    )}
                   </div>
                 )}
 
@@ -3929,7 +5127,7 @@ export default function ClientLabPortal() {
                     {todaysPatients.length === 0 ? (
                       <p className="text-sm text-slate-400">No patients registered for today yet.</p>
                     ) : (
-                      <div className="space-y-2">
+                      <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
                         {todaysPatients.map((p) => {
                           const isTodayOpen = expandedTodayPatientId === p.id;
                           const isReportMenuOpen = openReportMenuId === p.id;
@@ -4360,7 +5558,7 @@ export default function ClientLabPortal() {
                     {groupedHistoryByDate.length === 0 ? (
                       <p className="text-sm text-slate-400">No patient records found.</p>
                     ) : (
-                      <div className="space-y-4">
+                      <div className="max-h-[420px] overflow-y-auto space-y-4 pr-1">
                         {groupedHistoryByDate.map(([dateKey, datePatients]) => {
                           const isDateCollapsed = Boolean(collapsedHistoryDates[dateKey]);
                           const dateTotal = datePatients.reduce(
@@ -4636,167 +5834,6 @@ export default function ClientLabPortal() {
                             </div>
                           );
                         })}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {activeTab === 'referral_income' && (
-                  <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-6 space-y-5 shadow-xl">
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-                      <div>
-                        <h2 className="text-lg font-bold text-white">
-                          Doctor Referral &amp; Monthly Income
-                        </h2>
-                        <p className="text-xs text-slate-400">
-                          Switch between Doctor Referrals (including Self) and Monthly Lab Income.
-                        </p>
-                      </div>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setReferralSubView('referrals')}
-                          style={
-                            referralSubView === 'referrals'
-                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                              : GREEN_BLACK_RADIANT_STYLE
-                          }
-                          className="px-4 py-2 rounded-xl text-xs font-bold text-white"
-                        >
-                          Doctor Referral
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setReferralSubView('income')}
-                          style={
-                            referralSubView === 'income'
-                              ? GREEN_BLACK_RADIANT_ACTIVE_STYLE
-                              : GREEN_BLACK_RADIANT_STYLE
-                          }
-                          className="px-4 py-2 rounded-xl text-xs font-bold text-white"
-                        >
-                          Monthly Income
-                        </button>
-                      </div>
-                    </div>
-
-                    {referralSubView === 'referrals' ? (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-sm border-collapse">
-                          <thead>
-                            <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
-                              <th className="py-2.5 px-3">Month</th>
-                              <th className="py-2.5 px-3">Referring Doctor</th>
-                              <th className="py-2.5 px-3">Patients</th>
-                              <th className="py-2.5 px-3">Referred Bill Total</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800">
-                            {referralRows.length === 0 ? (
-                              <tr>
-                                <td colSpan={4} className="py-4 px-3 text-slate-400 text-xs">
-                                  No patient entries recorded yet.
-                                </td>
-                              </tr>
-                            ) : (
-                              referralRows.map((row) => (
-                                <tr
-                                  key={`${row.monthKey}-${row.doctorName}`}
-                                  className="hover:bg-slate-800/40"
-                                >
-                                  <td className="py-2.5 px-3 font-mono text-xs text-blue-300">
-                                    {row.monthKey}
-                                  </td>
-                                  <td className="py-2.5 px-3 font-bold text-white">
-                                    {row.doctorName}
-                                  </td>
-                                  <td className="py-2.5 px-3">{row.patientCount}</td>
-                                  <td className="py-2.5 px-3 text-emerald-300 font-semibold">
-                                    ₹{row.totalBillAmount.toFixed(2)}
-                                  </td>
-                                </tr>
-                              ))
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              exportPatientsToCsv(
-                                patients,
-                                `DRN_Lab_Report_${getTodayIso()}.csv`
-                              )
-                            }
-                            style={GREEN_BLACK_RADIANT_STYLE}
-                            className="px-3.5 py-2 rounded-xl text-xs font-bold text-white"
-                          >
-                            Download CSV Backup
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const blob = new Blob(
-                                [JSON.stringify({ labProfile, patients, b2bPartners }, null, 2)],
-                                { type: 'application/json' }
-                              );
-                              const url = URL.createObjectURL(blob);
-                              const a = document.createElement('a');
-                              a.href = url;
-                              a.download = `DRN_Full_Backup_${getTodayIso()}.json`;
-                              a.click();
-                              URL.revokeObjectURL(url);
-                            }}
-                            style={GREEN_BLACK_RADIANT_STYLE}
-                            className="px-3.5 py-2 rounded-xl text-xs font-bold text-white"
-                          >
-                            Download Full Backup (.JSON)
-                          </button>
-                        </div>
-
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left text-sm border-collapse">
-                            <thead>
-                              <tr className="border-b border-slate-800 text-blue-300 text-xs uppercase">
-                                <th className="py-2.5 px-3">Month</th>
-                                <th className="py-2.5 px-3">Patients</th>
-                                <th className="py-2.5 px-3">Billed Total</th>
-                                <th className="py-2.5 px-3">Collected</th>
-                                <th className="py-2.5 px-3">Pending Due</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-800">
-                              {monthlyIncomeSummary.length === 0 ? (
-                                <tr>
-                                  <td colSpan={5} className="py-4 px-3 text-slate-400 text-xs">
-                                    No monthly income records yet.
-                                  </td>
-                                </tr>
-                              ) : (
-                                monthlyIncomeSummary.map((m) => (
-                                  <tr key={m.month} className="hover:bg-slate-800/40">
-                                    <td className="py-2.5 px-3 font-mono font-bold text-blue-300">
-                                      {m.month}
-                                    </td>
-                                    <td className="py-2.5 px-3">{m.patientsCount}</td>
-                                    <td className="py-2.5 px-3 font-bold text-white">
-                                      ₹{m.billedTotal.toFixed(2)}
-                                    </td>
-                                    <td className="py-2.5 px-3 font-bold text-emerald-400">
-                                      ₹{m.collectedTotal.toFixed(2)}
-                                    </td>
-                                    <td className="py-2.5 px-3 font-bold text-amber-400">
-                                      ₹{m.dueTotal.toFixed(2)}
-                                    </td>
-                                  </tr>
-                                ))
-                              )}
-                            </tbody>
-                          </table>
-                        </div>
                       </div>
                     )}
                   </div>
@@ -5444,11 +6481,58 @@ export default function ClientLabPortal() {
           </main>
         )}
 
+        {showOwnerGateModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+            <form
+              onSubmit={handleVerifyOwnerPasscode}
+              className="bg-slate-900 border border-emerald-500/70 rounded-2xl p-6 max-w-sm w-full space-y-4 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <h3 className="text-base font-black uppercase text-emerald-300">
+                  Owner Dashboard Lock
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowOwnerGateModal(false)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 text-xs font-bold text-slate-200"
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="text-xs text-slate-400">
+                Enter your 6-digit Owner Passcode to view income, commissions &amp; deleted patient audit.
+              </p>
+              <input
+                type="password"
+                maxLength={6}
+                autoFocus
+                required
+                value={ownerGateInput}
+                onChange={(e) => setOwnerGateInput(e.target.value.replace(/\D/g, ''))}
+                placeholder="Enter 6-digit passcode"
+                className="w-full rounded-xl bg-slate-950 border border-emerald-500/60 px-4 py-3 text-center text-lg font-black tracking-[0.4em] text-white"
+              />
+              {ownerGateError && (
+                <p className="text-xs font-bold text-red-400 text-center">{ownerGateError}</p>
+              )}
+              <button
+                type="submit"
+                style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                className="w-full py-2.5 rounded-xl text-xs font-black uppercase text-white"
+              >
+                Unlock Owner Dashboard
+              </button>
+            </form>
+          </div>
+        )}
+
         {showDevicesModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
             <div className="bg-slate-900 border border-blue-600/70 rounded-2xl p-5 max-w-md w-full space-y-4 shadow-2xl">
               <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                <h3 className="text-base font-bold text-white">Connected Devices (1)</h3>
+                <h3 className="text-base font-bold text-white">
+                  Connected Devices ({connectedDevices.length})
+                </h3>
                 <button
                   type="button"
                   onClick={() => setShowDevicesModal(false)}
@@ -5457,17 +6541,54 @@ export default function ClientLabPortal() {
                   ✕
                 </button>
               </div>
-              <div className="space-y-2 text-xs">
-                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex items-center justify-between">
-                  <div>
-                    <div className="font-bold text-white">Current Browser / Device</div>
-                    <div className="text-slate-400">Active session • {labUsername || 'Lab User'}</div>
+              <div className="space-y-2 text-xs max-h-64 overflow-y-auto">
+                {connectedDevices.length === 0 ? (
+                  <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex items-center justify-between">
+                    <div>
+                      <div className="font-bold text-white">Current Browser / Device</div>
+                      <div className="text-slate-400">Active session • {labUsername || 'Lab User'}</div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[10px] font-bold">
+                      Online
+                    </span>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[10px] font-bold">
-                    Online
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400">
+                ) : (
+                  connectedDevices.map((dev) => {
+                    const isMe = dev.device_id === deviceId;
+                    return (
+                      <div
+                        key={dev.device_id}
+                        className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-white truncate">
+                            {dev.device_type === 'mobile' ? '📱 ' : '🖥 '}
+                            {dev.device_label} {isMe ? '(This Device)' : ''}
+                          </div>
+                          <div className="text-slate-400 text-[11px]">
+                            {labUsername || 'Lab User'} • Active session
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[10px] font-bold">
+                            Online
+                          </span>
+                          {!isMe && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveDevice(dev.device_id)}
+                              title="Remove & logout this device"
+                              className="px-2 py-1 rounded-lg bg-red-950 border border-red-500/70 text-red-200 font-black hover:bg-red-800"
+                            >
+                              ❌
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+                <p className="text-[11px] text-slate-400 pt-1">
                   Plan Limit:{' '}
                   <strong className="text-sky-300">
                     {planTier === 'pro'

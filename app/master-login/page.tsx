@@ -22,9 +22,6 @@ const OWNER_ADMIN_EMAILS = Array.from(
 const OWNER_ADMIN_PASSWORD = (
   process.env.NEXT_PUBLIC_MASTER_ADMIN_PASSWORD || ""
 ).trim();
-const OWNER_ADMIN_MOBILE = (
-  process.env.NEXT_PUBLIC_MASTER_ADMIN_MOBILE || "9845980908"
-).trim();
 
 export default function MasterAdminLoginPage() {
   const router = useRouter();
@@ -36,11 +33,8 @@ export default function MasterAdminLoginPage() {
   const [errorMsg, setErrorMsg] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
 
-  // Forgot Password via Registered Mobile / Gmail OTP
+  // Forgot Password via Registered Gmail OTP
   const [forgotMode, setForgotMode] = useState(false);
-  const [forgotChannel, setForgotChannel] = useState<"mobile" | "email">(
-    "email"
-  );
   const [forgotOtpSent, setForgotOtpSent] = useState(false);
   const [forgotOtpInput, setForgotOtpInput] = useState("");
   const [forgotOtpVerified, setForgotOtpVerified] = useState(false);
@@ -161,25 +155,18 @@ export default function MasterAdminLoginPage() {
     }
   };
 
-  const handleSendAdminForgotOtp = async (channel: "mobile" | "email") => {
-    setForgotChannel(channel);
+  const handleSendAdminForgotOtp = async () => {
     setErrorMsg("");
     setInfoMsg("");
-    const dest =
-      channel === "mobile" ? OWNER_ADMIN_MOBILE : OWNER_ADMIN_EMAIL;
-    if (!dest) {
-      setErrorMsg(
-        `No registered ${
-          channel === "mobile" ? "mobile number" : "Gmail"
-        } configured for Master Admin.`
-      );
+    if (!OWNER_ADMIN_EMAIL) {
+      setErrorMsg("No registered Gmail configured for Master Admin.");
       return;
     }
     try {
       const sent = await dispatchAccountOtp({
         accountKey: "master_admin",
-        channel,
-        destination: dest,
+        channel: "email",
+        destination: OWNER_ADMIN_EMAIL,
         purpose: "MASTER_ADMIN_FORGOT_PASSWORD",
       });
       setForgotOtpSent(true);
@@ -292,32 +279,15 @@ export default function MasterAdminLoginPage() {
             {!forgotOtpVerified ? (
               <>
                 <p className="text-xs text-slate-300">
-                  Receive OTP on your registered Mobile or Gmail:
+                  Receive a 6-digit OTP on your registered Gmail:
                 </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleSendAdminForgotOtp("mobile")}
-                    className={`rounded-xl py-2.5 text-xs font-bold border ${
-                      forgotChannel === "mobile"
-                        ? "bg-sky-600 border-sky-400 text-white"
-                        : "bg-slate-900 border-slate-700 text-slate-300"
-                    }`}
-                  >
-                    Mobile OTP ({maskContactTarget("mobile", OWNER_ADMIN_MOBILE)})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSendAdminForgotOtp("email")}
-                    className={`rounded-xl py-2.5 text-xs font-bold border ${
-                      forgotChannel === "email"
-                        ? "bg-sky-600 border-sky-400 text-white"
-                        : "bg-slate-900 border-slate-700 text-slate-300"
-                    }`}
-                  >
-                    Gmail OTP ({maskContactTarget("email", OWNER_ADMIN_EMAIL)})
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleSendAdminForgotOtp}
+                  className="w-full rounded-xl py-2.5 text-xs font-bold border bg-sky-600 border-sky-400 text-white hover:bg-sky-500"
+                >
+                  Send Gmail OTP ({maskContactTarget("email", OWNER_ADMIN_EMAIL)})
+                </button>
 
                 <form
                   onSubmit={handleVerifyAdminForgotOtp}
@@ -334,7 +304,7 @@ export default function MasterAdminLoginPage() {
                     placeholder={
                       forgotOtpSent
                         ? "Enter 6-digit OTP"
-                        : "Select Mobile or Gmail OTP above"
+                        : "Click Send Gmail OTP above"
                     }
                     className="w-full rounded-xl border border-slate-800 bg-slate-900 px-4 py-3 text-center text-lg font-bold tracking-widest text-white"
                   />

@@ -15,6 +15,7 @@ interface LabClient {
   email?: string;
   city?: string;
   plan: "trial" | "simple" | "pro" | "inactive";
+  billing_cycle?: "monthly" | "quarterly" | "half_yearly" | "yearly" | "trial";
   expiry_date: string;
   monthly_limit: number;
   used_entries: number;
@@ -51,13 +52,16 @@ interface MasterConfig {
   upi_qr_data_url: string;
   simple_monthly_price: number;
   simple_quarterly_price: number;
+  simple_half_yearly_price: number;
   simple_yearly_price: number;
   pro_monthly_price: number;
   pro_quarterly_price: number;
+  pro_half_yearly_price: number;
   pro_yearly_price: number;
   credits_pack_size: number;
   credits_pack_price: number;
   machine_yearly_price: number;
+  simple_free_billing_limit: number;
 }
 
 interface ConfirmActionState {
@@ -74,13 +78,16 @@ const DEFAULT_CONFIG: MasterConfig = {
   upi_qr_data_url: "",
   simple_monthly_price: 499,
   simple_quarterly_price: 1299,
+  simple_half_yearly_price: 2499,
   simple_yearly_price: 4499,
   pro_monthly_price: 799,
   pro_quarterly_price: 2199,
+  pro_half_yearly_price: 4199,
   pro_yearly_price: 7499,
   credits_pack_size: 100,
   credits_pack_price: 299,
   machine_yearly_price: 2499,
+  simple_free_billing_limit: 500,
 };
 
 const BLUE_BLACK_RADIANT_STYLE: React.CSSProperties = {
@@ -138,6 +145,21 @@ function addDays(baseDateStr: string | undefined, days: number): string {
   return base.toISOString().split("T")[0];
 }
 
+function inferBillingCycle(
+  expiryDate?: string,
+  plan?: string
+): "monthly" | "quarterly" | "half_yearly" | "yearly" | "trial" {
+  if (plan === "trial") return "trial";
+  if (!expiryDate) return "monthly";
+  const daysLeft =
+    (new Date(`${formatDateOnly(expiryDate)}T23:59:59`).getTime() - Date.now()) /
+    (1000 * 60 * 60 * 24);
+  if (daysLeft >= 300) return "yearly";
+  if (daysLeft >= 150) return "half_yearly";
+  if (daysLeft >= 75) return "quarterly";
+  return "monthly";
+}
+
 function generateTotpSecret(length = 16): string {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   let out = "";
@@ -147,7 +169,11 @@ function generateTotpSecret(length = 16): string {
   return out;
 }
 
-function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
+function syncActiveLabBrowserState(
+  changedLab: LabClient,
+  removed = false,
+  simpleLimit = 500
+) {
   if (typeof window === "undefined") return;
   try {
     const rawActive = localStorage.getItem("drn_active_lab");
@@ -190,7 +216,7 @@ function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
       localStorage.setItem("drn_lab_plan_tier", mappedTier);
       localStorage.setItem(
         "drn_lab_monthly_limit",
-        String(changedLab.monthly_limit ?? 500)
+        String(changedLab.monthly_limit ?? simpleLimit)
       );
       localStorage.setItem(
         "drn_lab_extra_credits",
@@ -210,6 +236,8 @@ function syncActiveLabBrowserState(changedLab: LabClient, removed = false) {
 }
 
 function normalizeLabRow(r: any): LabClient {
+  const planVal = r.plan || (r.plan_tier === "pro" ? "pro" : "trial");
+  const expiryVal = formatDateOnly(r.expiry_date || r.subscription_ends_at || "");
   return {
     id: isValidUuid(String(r.id || "")) ? String(r.id) : makeUuid(),
     lab_name: r.lab_name || "",
@@ -219,8 +247,9 @@ function normalizeLabRow(r: any): LabClient {
     phone: r.phone || "",
     email: r.email || "",
     city: r.city || r.address || "",
-    plan: r.plan || (r.plan_tier === "pro" ? "pro" : "trial"),
-    expiry_date: formatDateOnly(r.expiry_date || r.subscription_ends_at || ""),
+    plan: planVal,
+    billing_cycle: r.billing_cycle || inferBillingCycle(expiryVal, planVal),
+    expiry_date: expiryVal,
     monthly_limit: Number(r.monthly_limit ?? r.monthly_patient_limit ?? 500),
     used_entries: Number(r.used_entries ?? 0),
     extra_credits: Number(r.extra_credits ?? r.extra_patient_credits ?? 0),
@@ -284,6 +313,11 @@ export default function MasterAdminDashboard() {
   const [utrQueue, setUtrQueue] = useState<UtrRequest[]>([]);
   const [incomeLog, setIncomeLog] = useState<IncomeEntry[]>([]);
   const [config, setConfig] = useState<MasterConfig>(DEFAULT_CONFIG);
+
+  const [activeSection, setActiveSection] = useState<
+    "overview" | "add_lab" | "clients" | "utr"
+  >("overview");
+
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<
     "all" | "active" | "expiring" | "expired"
@@ -449,6 +483,7 @@ export default function MasterAdminDashboard() {
     updatedLabs: LabClient[],
     changedLab?: LabClient
   ) => {
+    const simpleLimit = Number(config.simple_free_billing_limit) || 500;
     const normalizedList = updatedLabs.map((l) => ({
       ...l,
       id: isValidUuid(l.id) ? l.id : makeUuid(),
@@ -470,7 +505,7 @@ export default function MasterAdminDashboard() {
         };
 
       setEditingLab(target);
-      syncActiveLabBrowserState(target, false);
+      syncActiveLabBrowserState(target, false, simpleLimit);
 
       const payload = buildLabDbPayload(target);
       const { data: savedRows, error } = await upsertLabsWithFallback([
@@ -486,6 +521,7 @@ export default function MasterAdminDashboard() {
           password: savedRows[0].password || target.password,
           email: savedRows[0].email || target.email,
           plan: savedRows[0].plan || target.plan,
+          billing_cycle: target.billing_cycle,
           expiry_date: formatDateOnly(
             savedRows[0].expiry_date || target.expiry_date
           ),
@@ -500,7 +536,7 @@ export default function MasterAdminDashboard() {
         );
         setLabs(finalList);
         localStorage.setItem("drn_saas_labs", JSON.stringify(finalList));
-        syncActiveLabBrowserState(rowNorm, false);
+        syncActiveLabBrowserState(rowNorm, false, simpleLimit);
         flash(`Saved "${rowNorm.lab_name}" to Supabase cloud!`);
       }
     }
@@ -574,9 +610,22 @@ export default function MasterAdminDashboard() {
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    localStorage.setItem("drn_master_config", JSON.stringify(config));
-    await supabase.from("master_settings").upsert({ id: 1, ...config });
-    flash("Master UPI ID, QR Code & Plan Pricing saved!");
+    const safeLimit = Math.max(1, Number(config.simple_free_billing_limit) || 500);
+    const nextConfig: MasterConfig = {
+      ...config,
+      simple_free_billing_limit: safeLimit,
+    };
+    setConfig(nextConfig);
+    localStorage.setItem("drn_master_config", JSON.stringify(nextConfig));
+    localStorage.setItem("drn_simple_lab_billing_limit", String(safeLimit));
+    try {
+      await supabase.from("master_settings").upsert({ id: 1, ...nextConfig });
+    } catch {
+      // Fallback to localStorage if column isn't added yet
+    }
+    flash(
+      `Master UPI ID, QR Code, Plan Pricing & Simple Lab Limit (${safeLimit} billings) saved!`
+    );
   };
 
   const handleQrUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -608,6 +657,7 @@ export default function MasterAdminDashboard() {
       return;
     }
 
+    const simpleLimit = Number(config.simple_free_billing_limit) || 500;
     const created: LabClient = {
       id: makeUuid(),
       lab_name: newLab.lab_name.trim(),
@@ -618,8 +668,14 @@ export default function MasterAdminDashboard() {
       email: newLab.email.trim(),
       city: newLab.city.trim(),
       plan: newLab.plan,
+      billing_cycle:
+        newLab.plan === "trial"
+          ? "trial"
+          : newLab.days >= 300
+          ? "yearly"
+          : "monthly",
       expiry_date: setDaysFromToday(Number(newLab.days) || 7),
-      monthly_limit: newLab.plan === "pro" ? 999999 : 500,
+      monthly_limit: newLab.plan === "pro" ? 999999 : simpleLimit,
       used_entries: 0,
       extra_credits: 0,
       machine_interface_active: newLab.plan === "pro",
@@ -656,6 +712,7 @@ export default function MasterAdminDashboard() {
       plan: "trial",
       days: 7,
     });
+    setActiveSection("clients");
   };
 
   const askConfirm = (
@@ -685,6 +742,14 @@ export default function MasterAdminDashboard() {
           : lab.plan === "inactive"
           ? "simple"
           : lab.plan,
+      billing_cycle:
+        safeDays >= 300
+          ? "yearly"
+          : safeDays >= 150
+          ? "half_yearly"
+          : safeDays >= 75
+          ? "quarterly"
+          : "monthly",
       expiry_date: setDaysFromToday(safeDays),
     };
     await persistLabs(
@@ -697,22 +762,33 @@ export default function MasterAdminDashboard() {
   };
 
   const triggerActivateSimple = (lab: LabClient, days = modalDurationDays) => {
+    const simpleLimit = Number(config.simple_free_billing_limit) || 500;
     const price =
-      days >= 365
+      days >= 300
         ? config.simple_yearly_price
-        : days >= 90
+        : days >= 150
+        ? config.simple_half_yearly_price
+        : days >= 75
         ? config.simple_quarterly_price
         : config.simple_monthly_price;
     askConfirm(
       "Activate Simple Plan",
-      `Activate Simple Plan (${days} days from today) for "${lab.lab_name}"?`,
+      `Activate Simple Plan (${days} days, ${simpleLimit} free billings) for "${lab.lab_name}"?`,
       "Yes, Activate Simple",
       false,
       async () => {
         const updated: LabClient = {
           ...lab,
           plan: "simple",
-          monthly_limit: 500,
+          billing_cycle:
+            days >= 300
+              ? "yearly"
+              : days >= 150
+              ? "half_yearly"
+              : days >= 75
+              ? "quarterly"
+              : "monthly",
+          monthly_limit: simpleLimit,
           expiry_date: setDaysFromToday(days),
         };
         await persistLabs(
@@ -744,9 +820,11 @@ export default function MasterAdminDashboard() {
 
   const triggerActivatePro = (lab: LabClient, days = modalDurationDays) => {
     const price =
-      days >= 365
+      days >= 300
         ? config.pro_yearly_price
-        : days >= 90
+        : days >= 150
+        ? config.pro_half_yearly_price
+        : days >= 75
         ? config.pro_quarterly_price
         : config.pro_monthly_price;
     askConfirm(
@@ -758,6 +836,14 @@ export default function MasterAdminDashboard() {
         const updated: LabClient = {
           ...lab,
           plan: "pro",
+          billing_cycle:
+            days >= 300
+              ? "yearly"
+              : days >= 150
+              ? "half_yearly"
+              : days >= 75
+              ? "quarterly"
+              : "monthly",
           monthly_limit: 999999,
           machine_interface_active: true,
           expiry_date: setDaysFromToday(days),
@@ -894,6 +980,7 @@ export default function MasterAdminDashboard() {
     }
 
     const daysToGrant = Number(req.duration_days) || 365;
+    const simpleLimit = Number(config.simple_free_billing_limit) || 500;
 
     askConfirm(
       "Agree & Approve UTR",
@@ -904,10 +991,12 @@ export default function MasterAdminDashboard() {
         const updated: LabClient = { ...targetLab };
         if (req.category === "simple") {
           updated.plan = "simple";
-          updated.monthly_limit = 500;
+          updated.billing_cycle = daysToGrant >= 300 ? "yearly" : "monthly";
+          updated.monthly_limit = simpleLimit;
           updated.expiry_date = setDaysFromToday(daysToGrant);
         } else if (req.category === "pro") {
           updated.plan = "pro";
+          updated.billing_cycle = daysToGrant >= 300 ? "yearly" : "monthly";
           updated.monthly_limit = 999999;
           updated.machine_interface_active = true;
           updated.expiry_date = setDaysFromToday(daysToGrant);
@@ -1046,11 +1135,44 @@ export default function MasterAdminDashboard() {
     );
   }
 
+  const nowMs = Date.now();
+  const getDaysLeft = (lab: LabClient) => {
+    const expMs = lab.expiry_date
+      ? new Date(`${formatDateOnly(lab.expiry_date)}T23:59:59`).getTime()
+      : 0;
+    return expMs ? (expMs - nowMs) / (1000 * 60 * 60 * 24) : -1;
+  };
+
   const totalRevenue = incomeLog.reduce(
     (sum, i) => sum + (Number(i.amount) || 0),
     0
   );
-  const nowMs = Date.now();
+  const simpleLabsCount = labs.filter(
+    (l) => l.plan === "simple" || l.plan === "trial"
+  ).length;
+  const proLabsCount = labs.filter((l) => l.plan === "pro").length;
+  const machineActiveCount = labs.filter(
+    (l) => l.machine_interface_active
+  ).length;
+  const extraCreditActiveCount = labs.filter(
+    (l) => (Number(l.extra_credits) || 0) > 0
+  ).length;
+
+  const activeLabsCount = labs.filter(
+    (l) => l.plan !== "inactive" && getDaysLeft(l) >= 0
+  ).length;
+  const cancelledLabsCount = labs.filter(
+    (l) => l.plan === "inactive" || getDaysLeft(l) < 0
+  ).length;
+  const monthlyRechargeCount = labs.filter((l) => {
+    const cyc = l.billing_cycle || inferBillingCycle(l.expiry_date, l.plan);
+    return l.plan !== "inactive" && (cyc === "monthly" || cyc === "quarterly");
+  }).length;
+  const yearlyRechargeCount = labs.filter((l) => {
+    const cyc = l.billing_cycle || inferBillingCycle(l.expiry_date, l.plan);
+    return l.plan !== "inactive" && (cyc === "yearly" || cyc === "half_yearly");
+  }).length;
+
   const filteredLabs = labs.filter((l) => {
     const matchesQuery =
       l.lab_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -1058,11 +1180,7 @@ export default function MasterAdminDashboard() {
       (l.city || "").toLowerCase().includes(searchQuery.toLowerCase());
     if (!matchesQuery) return false;
 
-    const expMs = l.expiry_date
-      ? new Date(`${formatDateOnly(l.expiry_date)}T23:59:59`).getTime()
-      : 0;
-    const daysLeft = expMs ? (expMs - nowMs) / (1000 * 60 * 60 * 24) : -1;
-
+    const daysLeft = getDaysLeft(l);
     if (statusFilter === "active") {
       return l.plan !== "inactive" && daysLeft > 15;
     }
@@ -1075,10 +1193,33 @@ export default function MasterAdminDashboard() {
     return true;
   });
 
+  const planChartBars = [
+    { label: "Total", value: labs.length, color: "#38bdf8" },
+    { label: "Simple", value: simpleLabsCount, color: "#818cf8" },
+    { label: "Pro", value: proLabsCount, color: "#2563eb" },
+    { label: "Machine", value: machineActiveCount, color: "#10b981" },
+    { label: "Credits", value: extraCreditActiveCount, color: "#f59e0b" },
+    { label: "Monthly", value: monthlyRechargeCount, color: "#06b6d4" },
+    { label: "Yearly", value: yearlyRechargeCount, color: "#a855f7" },
+    { label: "Active", value: activeLabsCount, color: "#22c55e" },
+    { label: "Cancelled", value: cancelledLabsCount, color: "#ef4444" },
+  ];
+  const maxPlanBar = Math.max(1, ...planChartBars.map((b) => b.value));
+
+  const incomeBars = incomeLog
+    .slice(0, 6)
+    .reverse()
+    .map((entry) => ({
+      label: entry.date.slice(5),
+      value: Number(entry.amount) || 0,
+      title: `${entry.lab_name} — ${entry.item}`,
+    }));
+  const maxIncomeBar = Math.max(1, ...incomeBars.map((b) => b.value));
+
   return (
     <AdminPinGate>
       <div className="min-h-screen bg-slate-950 text-slate-100 pb-12">
-        <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-4 sm:px-8 py-4 flex items-center justify-between gap-2">
+        <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-lg sm:text-xl font-black tracking-wide text-sky-400 uppercase">
               DRN DIGITAL LAB — MASTER ADMIN
@@ -1088,7 +1229,64 @@ export default function MasterAdminDashboard() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveSection("add_lab")}
+              style={
+                activeSection === "add_lab"
+                  ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                  : BLUE_BLACK_RADIANT_STYLE
+              }
+              className="rounded-xl px-3.5 py-2 text-xs font-black uppercase text-white transition"
+            >
+              + Add New Lab
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSection("clients")}
+              style={
+                activeSection === "clients"
+                  ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                  : BLUE_BLACK_RADIANT_STYLE
+              }
+              className="rounded-xl px-3.5 py-2 text-xs font-black uppercase text-white transition"
+            >
+              Client Laboratories ({labs.length})
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSection("utr")}
+              style={
+                utrQueue.length > 0
+                  ? RED_BLACK_RADIANT_BTN_STYLE
+                  : activeSection === "utr"
+                  ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                  : BLUE_BLACK_RADIANT_STYLE
+              }
+              className="flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-black uppercase text-white transition"
+            >
+              <span>Pending UTR</span>
+              <span className="rounded-full bg-black/50 px-2 py-0.5 text-[11px] font-black text-amber-300 border border-amber-400/50">
+                {utrQueue.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSection("overview")}
+              style={
+                activeSection === "overview"
+                  ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                  : BLUE_BLACK_RADIANT_STYLE
+              }
+              className="rounded-xl px-3 py-2 text-xs font-bold uppercase text-white transition"
+            >
+              Overview
+            </button>
+
             <button
               type="button"
               onClick={handleSyncAllToCloud}
@@ -1098,6 +1296,7 @@ export default function MasterAdminDashboard() {
             >
               {syncingCloud ? "Syncing..." : "☁ Sync Cloud"}
             </button>
+
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
@@ -1120,391 +1319,597 @@ export default function MasterAdminDashboard() {
         )}
 
         <main className="mx-auto max-w-7xl px-4 sm:px-8 mt-6 space-y-6">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-              <p className="text-xs text-slate-400 uppercase">Total Labs</p>
-              <p className="mt-1 text-2xl font-black text-white">{labs.length}</p>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-              <p className="text-xs text-slate-400 uppercase">Pro Labs</p>
-              <p className="mt-1 text-2xl font-black text-sky-400">
-                {labs.filter((l) => l.plan === "pro").length}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-              <p className="text-xs text-slate-400 uppercase">Machine Active</p>
-              <p className="mt-1 text-2xl font-black text-emerald-400">
-                {labs.filter((l) => l.machine_interface_active).length}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-              <p className="text-xs text-slate-400 uppercase">Total Income</p>
-              <p className="mt-1 text-2xl font-black text-amber-400">
-                ₹{totalRevenue.toLocaleString("en-IN")}
-              </p>
-            </div>
-          </div>
-
-          <section className="rounded-2xl border border-amber-500/40 bg-amber-950/20 p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <h2 className="text-sm font-black uppercase tracking-wider text-amber-300">
-                Pending UTR Recharge Approvals ({utrQueue.length})
-              </h2>
-              <span className="text-[11px] text-amber-200/80">
-                Client UTR requests from /lab appear here for approval
-              </span>
-            </div>
-            {utrQueue.length === 0 ? (
-              <p className="text-xs text-slate-400">
-                No pending UTR recharge requests right now.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {utrQueue.map((req) => (
-                  <div
-                    key={req.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900 px-4 py-3"
-                  >
-                    <div>
-                      <p className="text-sm font-bold text-white">
-                        {req.lab_name}{" "}
-                        <span className="ml-2 rounded bg-sky-500/20 px-2 py-0.5 text-xs text-sky-300">
-                          {req.plan_label}
-                        </span>
-                      </p>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        Amount:{" "}
-                        <strong className="text-emerald-400">
-                          ₹{req.amount}
-                        </strong>{" "}
-                        • UTR:{" "}
-                        <strong className="text-amber-300">
-                          {req.utr_number}
-                        </strong>
-                      </p>
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleApproveUtr(req)}
-                        style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
-                        className="rounded-xl px-4 py-2 text-xs font-bold uppercase text-white"
-                      >
-                        Agree / Approve
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRejectUtr(req)}
-                        style={RED_BLACK_RADIANT_BTN_STYLE}
-                        className="rounded-xl px-3.5 py-2 text-xs font-bold uppercase text-white"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-            <h2 className="text-sm font-black uppercase tracking-wider text-sky-400 mb-4">
-              + Add New Client Laboratory
-            </h2>
-            <form
-              onSubmit={handleCreateLab}
-              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
-            >
-              <input
-                type="text"
-                required
-                placeholder="Lab Name *"
-                value={newLab.lab_name}
-                onChange={(e) =>
-                  setNewLab({ ...newLab, lab_name: e.target.value })
-                }
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Owner Name *"
-                value={newLab.owner_name}
-                onChange={(e) =>
-                  setNewLab({ ...newLab, owner_name: e.target.value })
-                }
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Mobile Number * (for OTP)"
-                value={newLab.phone}
-                onChange={(e) =>
-                  setNewLab({ ...newLab, phone: e.target.value })
-                }
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <input
-                type="email"
-                required
-                placeholder="Gmail ID * (for OTP)"
-                value={newLab.email}
-                onChange={(e) =>
-                  setNewLab({ ...newLab, email: e.target.value })
-                }
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Create Username *"
-                value={newLab.username}
-                onChange={(e) =>
-                  setNewLab({ ...newLab, username: e.target.value })
-                }
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Create Password *"
-                value={newLab.password}
-                onChange={(e) =>
-                  setNewLab({ ...newLab, password: e.target.value })
-                }
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <input
-                type="text"
-                placeholder="City / Place (Optional)"
-                value={newLab.city}
-                onChange={(e) => setNewLab({ ...newLab, city: e.target.value })}
-                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-              />
-              <div className="flex gap-2">
-                <select
-                  value={newLab.plan}
-                  onChange={(e) =>
-                    setNewLab({
-                      ...newLab,
-                      plan: e.target.value as "trial" | "simple" | "pro",
-                      days: e.target.value === "trial" ? 7 : 365,
-                    })
-                  }
-                  className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
-                >
-                  <option value="trial">7-Day Free Trial</option>
-                  <option value="simple">Simple Plan</option>
-                  <option value="pro">Pro Lab Plan</option>
-                </select>
-                <button
-                  type="submit"
-                  style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
-                  className="rounded-xl px-4 py-2.5 text-xs font-bold uppercase text-white whitespace-nowrap"
-                >
-                  Create
-                </button>
-              </div>
-            </form>
-          </section>
-
-          <section className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-black uppercase tracking-wider text-white mr-2">
-                  Client Laboratories ({filteredLabs.length})
-                </h2>
-                {(["all", "active", "expiring", "expired"] as const).map(
-                  (tab) => (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => setStatusFilter(tab)}
-                      style={
-                        statusFilter === tab
-                          ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
-                          : BLUE_BLACK_RADIANT_STYLE
-                      }
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold uppercase text-white ${
-                        statusFilter === tab ? "" : "opacity-75 hover:opacity-100"
-                      }`}
-                    >
-                      {tab === "all"
-                        ? "All"
-                        : tab === "expiring"
-                        ? "Expiring Soon"
-                        : tab}
-                    </button>
-                  )
-                )}
-              </div>
-              <input
-                type="text"
-                placeholder="Search lab name, username, city..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full sm:w-72 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs text-white"
-              />
-            </div>
-
-            {filteredLabs.length === 0 ? (
-              <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center text-xs text-slate-400">
-                No laboratories found for this filter.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {filteredLabs.map((lab) => {
-                  const isRevealed = Boolean(revealedLabIds[lab.id]);
-                  return (
-                    <div
-                      key={lab.id}
-                      className="rounded-2xl border border-slate-800 bg-slate-900 p-4 flex flex-wrap items-center justify-between gap-4"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-base font-black text-white">
-                            {lab.lab_name}
-                          </h3>
-                          <span
-                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                              lab.plan === "pro"
-                                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
-                                : lab.plan === "simple"
-                                ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/40"
-                                : lab.plan === "trial"
-                                ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                                : "bg-red-500/20 text-red-300 border border-red-500/40"
-                            }`}
-                          >
-                            {String(lab.plan || "starter").toUpperCase()}
-                          </span>
-                          <span
-                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                              lab.machine_interface_active
-                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                                : "bg-slate-800 text-slate-400"
-                            }`}
-                          >
-                            {lab.machine_interface_active
-                              ? "MACHINE INTERFACE: ACTIVE"
-                              : "MACHINE INTERFACE: LOCKED"}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-                          <span>
-                            User:{" "}
-                            <strong className="text-slate-200">
-                              {lab.username}
-                            </strong>
-                          </span>
-                          <span>
-                            • Pass:{" "}
-                            <strong className="text-slate-200 font-mono">
-                              {isRevealed ? lab.password : "••••••••"}
-                            </strong>
-                            <button
-                              type="button"
-                              onClick={() => toggleRevealLabPassword(lab.id)}
-                              className="ml-1.5 text-[10px] text-sky-400 hover:underline"
-                            >
-                              {isRevealed ? "Hide" : "Show"}
-                            </button>
-                          </span>
-                          {lab.phone ? <span>• Mobile: {lab.phone}</span> : null}
-                          {lab.email ? <span>• Gmail: {lab.email}</span> : null}
-                          {lab.city ? <span>• {lab.city}</span> : null}
-                          <span>
-                            • Valid Till:{" "}
-                            <strong className="text-sky-300">
-                              {formatDateOnly(lab.expiry_date)}
-                            </strong>
-                          </span>
-                          <span>
-                            • Extra Credits:{" "}
-                            <strong className="text-amber-300">
-                              {lab.extra_credits || 0}
-                            </strong>
-                          </span>
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingLab({
-                            ...lab,
-                            expiry_date: formatDateOnly(lab.expiry_date),
-                          });
-                          setModalDurationDays(365);
-                          setModalCreditQty(config.credits_pack_size || 100);
-                          setConfirmDeleteInModal(false);
-                          setRevealModalPassword(false);
-                        }}
-                        style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
-                        className="rounded-xl px-4 py-2 text-xs font-bold uppercase text-white"
-                      >
-                        ✎ Edit &amp; Plans
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-black uppercase tracking-wider text-amber-400">
-                Recent Activations &amp; Income Log ({incomeLog.length})
-              </h2>
-              {incomeLog.length > 0 && (
+          {activeSection === "overview" && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
                 <button
                   type="button"
                   onClick={() => {
-                    setIncomeLog([]);
-                    localStorage.removeItem("drn_income_log");
-                    flash("Cleared local income log.");
+                    setStatusFilter("all");
+                    setActiveSection("clients");
                   }}
-                  style={BLUE_BLACK_RADIANT_STYLE}
-                  className="rounded-lg px-3 py-1 text-[11px] font-bold text-white"
+                  className="text-left rounded-2xl border border-sky-500/40 bg-slate-900 p-4 hover:border-sky-400 transition"
                 >
-                  Clear Log
+                  <p className="text-[11px] text-sky-300 font-bold uppercase">
+                    Total Labs
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-white">
+                    {labs.length}
+                  </p>
                 </button>
-              )}
-            </div>
 
-            {incomeLog.length === 0 ? (
-              <p className="text-xs text-slate-400">
-                No plan or add-on activations recorded yet.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-800 text-xs">
-                {incomeLog.slice(0, 15).map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="py-2.5 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div>
-                      <strong className="text-white">{entry.lab_name}</strong>{" "}
-                      <span className="text-slate-400">• {entry.item}</span>{" "}
-                      <span className="text-[11px] text-sky-400">
-                        ({entry.mode})
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <span className="text-slate-400">{entry.date}</span>
-                      <strong className="text-emerald-400">
-                        ₹{Number(entry.amount || 0).toLocaleString("en-IN")}
-                      </strong>
-                    </div>
-                  </div>
-                ))}
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                  <p className="text-[11px] text-indigo-300 font-bold uppercase">
+                    Simple Labs
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-indigo-300">
+                    {simpleLabsCount}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                  <p className="text-[11px] text-sky-400 font-bold uppercase">
+                    Pro Labs
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-sky-400">
+                    {proLabsCount}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                  <p className="text-[11px] text-emerald-400 font-bold uppercase">
+                    Machine Active
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-emerald-400">
+                    {machineActiveCount}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                  <p className="text-[11px] text-cyan-300 font-bold uppercase">
+                    Extra Credit Active
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-cyan-300">
+                    {extraCreditActiveCount}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                  <p className="text-[11px] text-amber-400 font-bold uppercase">
+                    Total Income
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-amber-400">
+                    ₹{totalRevenue.toLocaleString("en-IN")}
+                  </p>
+                </div>
               </div>
-            )}
-          </section>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+                  <p className="text-[11px] text-slate-400 uppercase">
+                    Monthly Recharge Labs
+                  </p>
+                  <p className="mt-1 text-xl font-black text-cyan-300">
+                    {monthlyRechargeCount}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+                  <p className="text-[11px] text-slate-400 uppercase">
+                    Yearly Recharge Labs
+                  </p>
+                  <p className="mt-1 text-xl font-black text-purple-300">
+                    {yearlyRechargeCount}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("active");
+                    setActiveSection("clients");
+                  }}
+                  className="text-left rounded-2xl border border-slate-800 bg-slate-900/90 p-4 hover:border-emerald-500/50 transition"
+                >
+                  <p className="text-[11px] text-slate-400 uppercase">
+                    Active Labs
+                  </p>
+                  <p className="mt-1 text-xl font-black text-emerald-400">
+                    {activeLabsCount}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("expired");
+                    setActiveSection("clients");
+                  }}
+                  className="text-left rounded-2xl border border-slate-800 bg-slate-900/90 p-4 hover:border-red-500/50 transition"
+                >
+                  <p className="text-[11px] text-slate-400 uppercase">
+                    Cancelled Labs
+                  </p>
+                  <p className="mt-1 text-xl font-black text-red-400">
+                    {cancelledLabsCount}
+                  </p>
+                </button>
+              </div>
+
+              <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+                  <div className="flex items-center justify-between mb-3">
+                    <h2 className="text-xs font-black uppercase tracking-wider text-sky-400">
+                      Lab Plans &amp; Status Graph
+                    </h2>
+                    <span className="text-[11px] text-slate-400">
+                      Simple Limit: {config.simple_free_billing_limit} billings
+                    </span>
+                  </div>
+                  <div className="flex items-end justify-between gap-2 h-[170px] pt-6 pb-2 border-b border-slate-800 overflow-x-auto">
+                    {planChartBars.map((bar) => {
+                      const barPx =
+                        bar.value === 0
+                          ? 6
+                          : Math.max(
+                              20,
+                              Math.round((bar.value / maxPlanBar) * 125)
+                            );
+                      return (
+                        <div
+                          key={bar.label}
+                          className="flex-1 min-w-[44px] flex flex-col items-center justify-end gap-1"
+                        >
+                          <span className="text-[11px] font-bold text-slate-200">
+                            {bar.value}
+                          </span>
+                          <div
+                            className="w-7 rounded-t-md transition-all"
+                            style={{
+                              height: `${barPx}px`,
+                              backgroundColor: bar.color,
+                            }}
+                          />
+                          <span className="text-[10px] text-slate-400 truncate w-full text-center">
+                            {bar.label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+                  <div className="flex items-center justify-between mb-3">
+                    <h2 className="text-xs font-black uppercase tracking-wider text-amber-400">
+                      Income Trend Graph
+                    </h2>
+                    <span className="text-[11px] text-slate-400">
+                      Total: ₹{totalRevenue.toLocaleString("en-IN")}
+                    </span>
+                  </div>
+                  {incomeBars.length === 0 ? (
+                    <div className="h-[170px] flex items-center justify-center text-xs text-slate-500">
+                      No income entries yet. Approve UTR or activate plans to see
+                      trend.
+                    </div>
+                  ) : (
+                    <div className="flex items-end justify-between gap-3 h-[170px] pt-6 pb-2 border-b border-slate-800 overflow-x-auto">
+                      {incomeBars.map((bar, idx) => {
+                        const barPx =
+                          bar.value === 0
+                            ? 6
+                            : Math.max(
+                                24,
+                                Math.round((bar.value / maxIncomeBar) * 125)
+                              );
+                        return (
+                          <div
+                            key={`${bar.label}-${idx}`}
+                            title={bar.title}
+                            className="flex-1 min-w-[54px] max-w-[90px] flex flex-col items-center justify-end gap-1"
+                          >
+                            <span className="text-[11px] font-bold text-emerald-300">
+                              ₹{bar.value}
+                            </span>
+                            <div
+                              className="w-10 rounded-t-md bg-gradient-to-t from-emerald-600 to-sky-400 transition-all"
+                              style={{ height: `${barPx}px` }}
+                            />
+                            <span className="text-[10px] text-slate-400">
+                              {bar.label}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </>
+          )}
+
+          {activeSection === "utr" && (
+            <section className="rounded-2xl border border-amber-500/40 bg-amber-950/20 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h2 className="text-sm font-black uppercase tracking-wider text-amber-300">
+                  Pending UTR Recharge Approvals ({utrQueue.length})
+                </h2>
+                <span className="text-[11px] text-amber-200/80">
+                  Client UTR requests from /lab appear here for approval
+                </span>
+              </div>
+              {utrQueue.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  No pending UTR recharge requests right now.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {utrQueue.map((req) => (
+                    <div
+                      key={req.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900 px-4 py-3"
+                    >
+                      <div>
+                        <p className="text-sm font-bold text-white">
+                          {req.lab_name}{" "}
+                          <span className="ml-2 rounded bg-sky-500/20 px-2 py-0.5 text-xs text-sky-300">
+                            {req.plan_label}
+                          </span>
+                        </p>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Amount:{" "}
+                          <strong className="text-emerald-400">
+                            ₹{req.amount}
+                          </strong>{" "}
+                          • UTR:{" "}
+                          <strong className="text-amber-300">
+                            {req.utr_number}
+                          </strong>
+                        </p>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleApproveUtr(req)}
+                          style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                          className="rounded-xl px-4 py-2 text-xs font-bold uppercase text-white"
+                        >
+                          Agree / Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRejectUtr(req)}
+                          style={RED_BLACK_RADIANT_BTN_STYLE}
+                          className="rounded-xl px-3.5 py-2 text-xs font-bold uppercase text-white"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {activeSection === "add_lab" && (
+            <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+              <h2 className="text-sm font-black uppercase tracking-wider text-sky-400 mb-4">
+                + Add New Client Laboratory
+              </h2>
+              <form
+                onSubmit={handleCreateLab}
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
+              >
+                <input
+                  type="text"
+                  required
+                  placeholder="Lab Name *"
+                  value={newLab.lab_name}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, lab_name: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Owner Name *"
+                  value={newLab.owner_name}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, owner_name: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Mobile Number * (for OTP)"
+                  value={newLab.phone}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, phone: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <input
+                  type="email"
+                  required
+                  placeholder="Gmail ID * (for OTP)"
+                  value={newLab.email}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, email: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Create Username *"
+                  value={newLab.username}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, username: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Create Password *"
+                  value={newLab.password}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, password: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  placeholder="City / Place (Optional)"
+                  value={newLab.city}
+                  onChange={(e) =>
+                    setNewLab({ ...newLab, city: e.target.value })
+                  }
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                />
+                <div className="flex gap-2">
+                  <select
+                    value={newLab.plan}
+                    onChange={(e) =>
+                      setNewLab({
+                        ...newLab,
+                        plan: e.target.value as "trial" | "simple" | "pro",
+                        days: e.target.value === "trial" ? 7 : 365,
+                      })
+                    }
+                    className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-white"
+                  >
+                    <option value="trial">7-Day Free Trial</option>
+                    <option value="simple">Simple Plan</option>
+                    <option value="pro">Pro Lab Plan</option>
+                  </select>
+                  <button
+                    type="submit"
+                    style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                    className="rounded-xl px-4 py-2.5 text-xs font-bold uppercase text-white whitespace-nowrap"
+                  >
+                    Create
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
+          {(activeSection === "clients" || activeSection === "overview") && (
+            <section className="space-y-5">
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-black uppercase tracking-wider text-white mr-2">
+                      Client Laboratories ({filteredLabs.length})
+                    </h2>
+                    {(["all", "active", "expiring", "expired"] as const).map(
+                      (tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setStatusFilter(tab)}
+                          style={
+                            statusFilter === tab
+                              ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
+                              : BLUE_BLACK_RADIANT_STYLE
+                          }
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold uppercase text-white ${
+                            statusFilter === tab
+                              ? ""
+                              : "opacity-75 hover:opacity-100"
+                          }`}
+                        >
+                          {tab === "all"
+                            ? "All"
+                            : tab === "expiring"
+                            ? "Expiring Soon"
+                            : tab}
+                        </button>
+                      )
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Search lab name, username, city..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full sm:w-72 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs text-white"
+                  />
+                </div>
+
+                {filteredLabs.length === 0 ? (
+                  <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center text-xs text-slate-400">
+                    No laboratories found for this filter.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredLabs.map((lab) => {
+                      const isRevealed = Boolean(revealedLabIds[lab.id]);
+                      return (
+                        <div
+                          key={lab.id}
+                          className="rounded-2xl border border-slate-800 bg-slate-900 p-4 flex flex-wrap items-center justify-between gap-4"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-base font-black text-white">
+                                {lab.lab_name}
+                              </h3>
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                                  lab.plan === "pro"
+                                    ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                                    : lab.plan === "simple"
+                                    ? "bg-indigo-500/20 text-indigo-300 border border-indigo-500/40"
+                                    : lab.plan === "trial"
+                                    ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                                    : "bg-red-500/20 text-red-300 border border-red-500/40"
+                                }`}
+                              >
+                                {String(lab.plan || "starter").toUpperCase()}
+                              </span>
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                                  lab.machine_interface_active
+                                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                                    : "bg-slate-800 text-slate-400"
+                                }`}
+                              >
+                                {lab.machine_interface_active
+                                  ? "MACHINE INTERFACE: ACTIVE"
+                                  : "MACHINE INTERFACE: LOCKED"}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span>
+                                User:{" "}
+                                <strong className="text-slate-200">
+                                  {lab.username}
+                                </strong>
+                              </span>
+                              <span>
+                                • Pass:{" "}
+                                <strong className="text-slate-200 font-mono">
+                                  {isRevealed ? lab.password : "••••••••"}
+                                </strong>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleRevealLabPassword(lab.id)}
+                                  className="ml-1.5 text-[10px] text-sky-400 hover:underline"
+                                >
+                                  {isRevealed ? "Hide" : "Show"}
+                                </button>
+                              </span>
+                              {lab.phone ? (
+                                <span>• Mobile: {lab.phone}</span>
+                              ) : null}
+                              {lab.email ? (
+                                <span>• Gmail: {lab.email}</span>
+                              ) : null}
+                              {lab.city ? <span>• {lab.city}</span> : null}
+                              <span>
+                                • Valid Till:{" "}
+                                <strong className="text-sky-300">
+                                  {formatDateOnly(lab.expiry_date)}
+                                </strong>
+                              </span>
+                              <span>
+                                • Extra Credits:{" "}
+                                <strong className="text-amber-300">
+                                  {lab.extra_credits || 0}
+                                </strong>
+                              </span>
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingLab({
+                                ...lab,
+                                expiry_date: formatDateOnly(lab.expiry_date),
+                              });
+                              setModalDurationDays(365);
+                              setModalCreditQty(config.credits_pack_size || 100);
+                              setConfirmDeleteInModal(false);
+                              setRevealModalPassword(false);
+                            }}
+                            style={BLUE_BLACK_RADIANT_ACTIVE_STYLE}
+                            className="rounded-xl px-4 py-2 text-xs font-bold uppercase text-white"
+                          >
+                            ✎ Edit &amp; Plans
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-sm font-black uppercase tracking-wider text-amber-400">
+                    Recent Activations &amp; Income Log ({incomeLog.length})
+                  </h2>
+                  {incomeLog.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncomeLog([]);
+                        localStorage.removeItem("drn_income_log");
+                        flash("Cleared local income log.");
+                      }}
+                      style={BLUE_BLACK_RADIANT_STYLE}
+                      className="rounded-lg px-3 py-1 text-[11px] font-bold text-white"
+                    >
+                      Clear Log
+                    </button>
+                  )}
+                </div>
+
+                {incomeLog.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    No plan or add-on activations recorded yet.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-800 text-xs">
+                    {incomeLog.slice(0, 15).map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <strong className="text-white">
+                            {entry.lab_name}
+                          </strong>{" "}
+                          <span className="text-slate-400">
+                            • {entry.item}
+                          </span>{" "}
+                          <span className="text-[11px] text-sky-400">
+                            ({entry.mode})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="text-slate-400">{entry.date}</span>
+                          <strong className="text-emerald-400">
+                            ₹{Number(entry.amount || 0).toLocaleString("en-IN")}
+                          </strong>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
         </main>
 
+        {/* Edit Lab Modal, Confirm Modal & Settings Modal remain unchanged from your working version */}
         {editingLab && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 py-6 overflow-y-auto">
             <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-5 max-h-[92vh] overflow-y-auto">
@@ -1572,7 +1977,10 @@ export default function MasterAdminDashboard() {
                       required
                       value={editingLab.lab_name}
                       onChange={(e) =>
-                        setEditingLab({ ...editingLab, lab_name: e.target.value })
+                        setEditingLab({
+                          ...editingLab,
+                          lab_name: e.target.value,
+                        })
                       }
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                     />
@@ -1628,7 +2036,10 @@ export default function MasterAdminDashboard() {
                       required
                       value={editingLab.username}
                       onChange={(e) =>
-                        setEditingLab({ ...editingLab, username: e.target.value })
+                        setEditingLab({
+                          ...editingLab,
+                          username: e.target.value,
+                        })
                       }
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                     />
@@ -1651,7 +2062,10 @@ export default function MasterAdminDashboard() {
                       required
                       value={editingLab.password}
                       onChange={(e) =>
-                        setEditingLab({ ...editingLab, password: e.target.value })
+                        setEditingLab({
+                          ...editingLab,
+                          password: e.target.value,
+                        })
                       }
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                     />
@@ -1704,7 +2118,8 @@ export default function MasterAdminDashboard() {
                       </div>
                       <p className="text-[11px] text-slate-400">
                         ₹{config.simple_monthly_price}/mo • ₹
-                        {config.simple_yearly_price}/yr
+                        {config.simple_yearly_price}/yr •{" "}
+                        {config.simple_free_billing_limit} free bills
                       </p>
                       <div className="flex gap-2">
                         <button
@@ -1934,7 +2349,7 @@ export default function MasterAdminDashboard() {
 
         {settingsOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
-            <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="w-full max-w-3xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h3 className="text-base font-black uppercase text-sky-400">
                   <span className="text-red-500 mr-1.5">⚙</span>Master Admin
@@ -2051,134 +2466,202 @@ export default function MasterAdminDashboard() {
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2">
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Simple Monthly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.simple_monthly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            simple_monthly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+                    <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2.5">
+                      <p className="text-xs font-black uppercase text-indigo-300 border-b border-slate-800 pb-1.5">
+                        Simple Lab
+                      </p>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Monthly (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.simple_monthly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              simple_monthly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Quarterly (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.simple_quarterly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              simple_quarterly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          6 Months (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.simple_half_yearly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              simple_half_yearly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          1 Year (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.simple_yearly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              simple_yearly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Simple Quarterly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.simple_quarterly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            simple_quarterly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
+
+                    <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2.5">
+                      <p className="text-xs font-black uppercase text-sky-400 border-b border-slate-800 pb-1.5">
+                        Pro Lab
+                      </p>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Monthly (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.pro_monthly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              pro_monthly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Quarterly (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.pro_quarterly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              pro_quarterly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          6 Months (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.pro_half_yearly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              pro_half_yearly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          1 Year (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.pro_yearly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              pro_yearly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Simple Yearly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.simple_yearly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            simple_yearly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Pro Monthly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.pro_monthly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            pro_monthly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Pro Quarterly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.pro_quarterly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            pro_quarterly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Pro Yearly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.pro_yearly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            pro_yearly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Credits Pack Price (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.credits_pack_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            credits_pack_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-sky-400 mb-1 font-bold">
-                        Machine Interface Yearly (₹)
-                      </label>
-                      <input
-                        type="number"
-                        value={config.machine_yearly_price}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            machine_yearly_price: Number(e.target.value),
-                          })
-                        }
-                        className="w-full rounded-lg border border-sky-500/40 bg-slate-950 px-3 py-2 text-xs text-white"
-                      />
+
+                    <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2.5">
+                      <p className="text-xs font-black uppercase text-emerald-400 border-b border-slate-800 pb-1.5">
+                        Credit &amp; Interface
+                      </p>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Credits Pack Price (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.credits_pack_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              credits_pack_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-sky-400 mb-1 font-bold">
+                          Machine Interface Yearly (₹)
+                        </label>
+                        <input
+                          type="number"
+                          value={config.machine_yearly_price}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              machine_yearly_price: Number(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border border-sky-500/40 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-amber-300 mb-1 font-bold">
+                          Simple Lab Credit Limit (Free Bills)
+                        </label>
+                        <input
+                          type="number"
+                          min={50}
+                          step={50}
+                          value={config.simple_free_billing_limit}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              simple_free_billing_limit: Number(e.target.value),
+                            })
+                          }
+                          placeholder="300 / 400 / 500"
+                          className="w-full rounded-lg border border-amber-500/40 bg-slate-900 px-3 py-2 text-xs text-white"
+                        />
+                      </div>
                     </div>
                   </div>
 
