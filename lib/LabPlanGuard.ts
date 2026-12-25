@@ -141,7 +141,11 @@ export async function consumeBilledEntryCredit(
 
   if (isProPlanValue(normalized.plan)) {
     const nextUsed = Number(normalized.used_entries ?? 0) + 1;
-    const updated = { ...normalized, used_entries: nextUsed, usage_month: currentMonth };
+    const updated = {
+      ...normalized,
+      used_entries: nextUsed,
+      usage_month: currentMonth,
+    };
     safeWriteLocalStorage("drn_active_lab", JSON.stringify(updated));
     if (isRealSupabaseId(updated.id)) {
       try {
@@ -225,7 +229,9 @@ export function getCurrentDeviceInfo(): {
   }
 
   const ua = navigator.userAgent || "";
-  const isMobile = /Android|iPhone|iPad|iPod|Mobile|Opera Mini|IEMobile/i.test(ua);
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile|Opera Mini|IEMobile/i.test(
+    ua
+  );
   const deviceType: "pc" | "mobile" = isMobile ? "mobile" : "pc";
 
   let osLabel = isMobile ? "Mobile" : "Computer";
@@ -248,17 +254,24 @@ export function getCurrentDeviceInfo(): {
   };
 }
 
-export function getPlanDeviceLimits(plan?: string): { maxPc: number; maxMobile: number } {
+export function getPlanDeviceLimits(plan?: string): {
+  maxPc: number;
+  maxMobile: number;
+} {
   if (isProPlanValue(plan)) {
     return { maxPc: 3, maxMobile: 2 };
   }
   return { maxPc: 1, maxMobile: 1 };
 }
 
-export function getStoredAccountDevices(accountKey: string): DeviceSessionEntry[] {
+export function getStoredAccountDevices(
+  accountKey: string
+): DeviceSessionEntry[] {
   if (typeof window === "undefined") return [];
   try {
-    const map = JSON.parse(localStorage.getItem("drn_account_devices_v1") || "{}");
+    const map = JSON.parse(
+      localStorage.getItem("drn_account_devices_v1") || "{}"
+    );
     return Array.isArray(map[accountKey]) ? map[accountKey] : [];
   } catch {
     return [];
@@ -271,7 +284,9 @@ export function saveStoredAccountDevices(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    const map = JSON.parse(localStorage.getItem("drn_account_devices_v1") || "{}");
+    const map = JSON.parse(
+      localStorage.getItem("drn_account_devices_v1") || "{}"
+    );
     map[accountKey] = devices;
     safeWriteLocalStorage("drn_account_devices_v1", JSON.stringify(map));
   } catch {
@@ -279,7 +294,10 @@ export function saveStoredAccountDevices(
   }
 }
 
-export function maskContactTarget(channel: "mobile" | "email", value: string): string {
+export function maskContactTarget(
+  channel: "mobile" | "email",
+  value: string
+): string {
   const clean = (value || "").trim();
   if (!clean) return "";
   if (channel === "mobile") {
@@ -301,7 +319,43 @@ export async function dispatchAccountOtp(params: {
   destination: string;
   purpose: string;
 }): Promise<{ code: string; infoText: string }> {
+  const cleanDest = (params.destination || "").trim();
+  if (!cleanDest) {
+    throw new Error(
+      `No registered ${
+        params.channel === "mobile" ? "mobile number" : "email"
+      } found.`
+    );
+  }
+
+  if (params.channel === "mobile") {
+    throw new Error(
+      "SMS OTP is not enabled yet. Please select Gmail OTP."
+    );
+  }
+
+  if (!cleanDest.includes("@")) {
+    throw new Error("Please enter a valid Gmail/email address.");
+  }
+
   const code = String(Math.floor(100000 + Math.random() * 900000));
+
+  const res = await fetch("/api/send-otp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: cleanDest,
+      otp: code,
+    }),
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(
+      data?.error || "Failed to send OTP email. Check Gmail App Password settings."
+    );
+  }
+
   if (typeof window !== "undefined") {
     try {
       sessionStorage.setItem(
@@ -309,7 +363,7 @@ export async function dispatchAccountOtp(params: {
         JSON.stringify({
           code,
           expiresAt: Date.now() + 10 * 60 * 1000,
-          destination: params.destination,
+          destination: cleanDest,
           channel: params.channel,
         })
       );
@@ -318,23 +372,12 @@ export async function dispatchAccountOtp(params: {
     }
   }
 
-  if (params.channel === "email" && params.destination.includes("@")) {
-    try {
-      await supabase.auth.signInWithOtp({
-        email: params.destination.trim(),
-        options: { shouldCreateUser: false },
-      });
-    } catch {
-      // Fall back to session OTP verification
-    }
-  }
-
   try {
     await supabase.from("otp_verifications").insert([
       {
         account_key: params.accountKey,
         channel: params.channel,
-        destination: params.destination,
+        destination: cleanDest,
         otp_code: code,
         purpose: params.purpose,
         created_at: new Date().toISOString(),
@@ -344,17 +387,17 @@ export async function dispatchAccountOtp(params: {
     // Optional audit table
   }
 
-  const masked = maskContactTarget(params.channel, params.destination);
+  const masked = maskContactTarget(params.channel, cleanDest);
   return {
     code,
-    infoText:
-      params.channel === "mobile"
-        ? `6-digit OTP sent to registered Mobile ${masked}.`
-        : `6-digit OTP sent to registered Email ${masked}.`,
+    infoText: `6-digit OTP sent to registered Email ${masked}.`,
   };
 }
 
-export function verifyAccountOtp(accountKey: string, enteredCode: string): boolean {
+export function verifyAccountOtp(
+  accountKey: string,
+  enteredCode: string
+): boolean {
   if (typeof window === "undefined") return false;
   const storageKey = normalizeOtpKey(accountKey);
   try {

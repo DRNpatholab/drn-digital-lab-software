@@ -164,6 +164,7 @@ export default function MasterAdminLoginPage() {
   const handleSendAdminForgotOtp = async (channel: "mobile" | "email") => {
     setForgotChannel(channel);
     setErrorMsg("");
+    setInfoMsg("");
     const dest =
       channel === "mobile" ? OWNER_ADMIN_MOBILE : OWNER_ADMIN_EMAIL;
     if (!dest) {
@@ -174,14 +175,18 @@ export default function MasterAdminLoginPage() {
       );
       return;
     }
-    const sent = await dispatchAccountOtp({
-      accountKey: "master_admin",
-      channel,
-      destination: dest,
-      purpose: "MASTER_ADMIN_FORGOT_PASSWORD",
-    });
-    setForgotOtpSent(true);
-    setInfoMsg(`${sent.infoText} (Demo OTP: ${sent.code})`);
+    try {
+      const sent = await dispatchAccountOtp({
+        accountKey: "master_admin",
+        channel,
+        destination: dest,
+        purpose: "MASTER_ADMIN_FORGOT_PASSWORD",
+      });
+      setForgotOtpSent(true);
+      setInfoMsg(sent.infoText);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to send OTP. Please try again.");
+    }
   };
 
   const handleVerifyAdminForgotOtp = (e: React.FormEvent) => {
