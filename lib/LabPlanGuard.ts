@@ -11,6 +11,13 @@ export interface DeviceSessionEntry {
 export interface LabQuotaState {
   id: string;
   plan?: string;
+  plan_tier?: string;
+  status?: string;
+  subscription_status?: string;
+  is_trial?: boolean;
+  trial_days?: number;
+  machine_interface_unlocked?: boolean;
+  machine_interface_addon?: boolean;
   expiry_date?: string;
   monthly_limit?: number;
   used_entries?: number;
@@ -21,8 +28,28 @@ export interface LabQuotaState {
   active_devices?: DeviceSessionEntry[];
 }
 
-function isProPlanValue(plan?: string): boolean {
-  return String(plan || "").toLowerCase().includes("pro");
+export function isTrialPlanValue(lab?: LabQuotaState | null): boolean {
+  if (!lab) return false;
+  const plan = String(lab.plan || lab.plan_tier || "").toLowerCase();
+  const status = String(lab.status || lab.subscription_status || "").toLowerCase();
+  return (
+    Boolean(lab.is_trial) ||
+    plan.includes("trial") ||
+    status.includes("trial") ||
+    Number(lab.trial_days || 0) > 0
+  );
+}
+
+export function isMachineInterfaceUnlocked(lab?: LabQuotaState | null): boolean {
+  if (!lab) return false;
+  if (isTrialPlanValue(lab)) return false;
+  return Boolean(lab.machine_interface_unlocked || lab.machine_interface_addon);
+}
+
+function isProPlanValue(plan?: string, lab?: LabQuotaState | null): boolean {
+  if (lab && isTrialPlanValue(lab)) return true;
+  const p = String(plan || lab?.plan || lab?.plan_tier || "").toLowerCase();
+  return p.includes("pro") || p.includes("trial");
 }
 
 function isRealSupabaseId(id?: string | null): boolean {
@@ -78,7 +105,7 @@ export function isLabSubscriptionActive(lab: LabQuotaState | null): boolean {
 }
 
 export function getQuotaSummary(lab: LabQuotaState | null) {
-  if (!lab || isProPlanValue(lab.plan)) {
+  if (!lab || isProPlanValue(lab.plan, lab)) {
     return {
       isUnlimited: true,
       used: Number(lab?.used_entries ?? 0),
@@ -90,7 +117,7 @@ export function getQuotaSummary(lab: LabQuotaState | null) {
   }
 
   const normalized = normalizeLabMonthlyUsage(lab);
-  const limit = Number(normalized.monthly_limit ?? 500);
+  const limit = Number(normalized.monthly_limit ?? 300);
   const used = Number(normalized.used_entries ?? 0);
   const extraCredits = Number(normalized.extra_credits ?? 0);
   const remainingBase = Math.max(0, limit - used);
@@ -118,7 +145,7 @@ export function canEnrollPatient(lab: LabQuotaState | null): {
         "Subscription is inactive or expired. Please renew to enroll patients.",
     };
   }
-  if (isProPlanValue(lab.plan)) return { allowed: true };
+  if (isProPlanValue(lab.plan, lab)) return { allowed: true };
 
   const quota = getQuotaSummary(lab);
   if (quota.remainingTotal > 0) {
@@ -139,7 +166,7 @@ export async function consumeBilledEntryCredit(
   const normalized = normalizeLabMonthlyUsage(lab);
   const currentMonth = getCurrentMonthStr();
 
-  if (isProPlanValue(normalized.plan)) {
+  if (isProPlanValue(normalized.plan, normalized)) {
     const nextUsed = Number(normalized.used_entries ?? 0) + 1;
     const updated = {
       ...normalized,
@@ -160,7 +187,7 @@ export async function consumeBilledEntryCredit(
     return updated;
   }
 
-  const limit = Number(normalized.monthly_limit ?? 500);
+  const limit = Number(normalized.monthly_limit ?? 300);
   const used = Number(normalized.used_entries ?? 0);
   let extra = Number(normalized.extra_credits ?? 0);
   const nextUsed = used + 1;

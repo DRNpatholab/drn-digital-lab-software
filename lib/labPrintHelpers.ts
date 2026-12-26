@@ -309,6 +309,24 @@ function buildInlineQrHtml(payload: string, size = 48): string {
   return `<div style="width:${size}px;height:${size}px;border:1.5px solid #000000;margin:0 auto;background:#ffffff;"></div>`;
 }
 
+async function loadImageAsDataUrl(url?: string): Promise<string> {
+  if (!url || typeof window === 'undefined') return '';
+  if (url.startsWith('data:image/')) return url;
+  try {
+    const res = await fetch(url, { mode: 'cors' });
+    if (!res.ok) return '';
+    const blob = await res.blob();
+    return await new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return '';
+  }
+}
+
 function getTestClinicalNoteText(test: BilledTestItem): string {
   const nameLower = `${test.code} ${test.name}`.toLowerCase();
   if (nameLower.includes('tft') || nameLower.includes('thyroid') || nameLower.includes('tsh')) {
@@ -434,6 +452,8 @@ async function buildDirectPdfBlob(
     const [titleR, titleG, titleB] = hexToRgbTuple(lab.lab_name_color);
     const pdfTitleFont = mapPdfFontFamily(lab.lab_name_font);
 
+    const logoDataUrl = withLetterhead ? await loadImageAsDataUrl(lab.logo_url) : '';
+
     const sampleCollectionDateTime = formatExactDayDateTime(
       patient.sample_collected_at || patient.created_at,
       patient.visit_date
@@ -513,14 +533,14 @@ async function buildDirectPdfBlob(
     const drawPageHeaderAndFooter = (pageNum: number, totalPagesCount: number) => {
       let y = 8;
       if (withLetterhead) {
-        if (lab.logo_url) {
+        if (logoDataUrl) {
           try {
-            doc.addImage(lab.logo_url, marginX, y, 13, 13);
+            doc.addImage(logoDataUrl, marginX, y, 13, 13);
           } catch {
             // Ignore
           }
         }
-        const textStartX = lab.logo_url ? marginX + 15 : marginX;
+        const textStartX = logoDataUrl ? marginX + 15 : marginX;
         doc.setFont(pdfTitleFont, 'bold');
         doc.setFontSize(15);
         doc.setTextColor(titleR, titleG, titleB);
@@ -770,8 +790,8 @@ async function buildDirectPdfBlob(
       }
     }
 
-    // Immediate END OF REPORT + divider line right after the last row, with ~1.5 in signature clearance below
-    const neededEndSpace = 44;
+    // Immediate END OF REPORT + divider line right after the last row, with signature + role block intact
+    const neededEndSpace = 48;
     if (y + neededEndSpace > pageH - 18) {
       startNewPage();
     }
@@ -785,20 +805,34 @@ async function buildDirectPdfBlob(
     doc.setLineWidth(0.5);
     doc.line(marginX, y + 5, pageW - marginX, y + 5);
 
-    const sigAnchorY = y + 34;
+    const sigAnchorY = y + 32;
     doc.setLineWidth(0.35);
-    doc.line(marginX + 8, sigAnchorY, marginX + 68, sigAnchorY);
-    doc.line(pageW - marginX - 68, sigAnchorY, pageW - marginX - 8, sigAnchorY);
+    doc.line(marginX + 8, sigAnchorY, marginX + 74, sigAnchorY);
+    doc.line(pageW - marginX - 74, sigAnchorY, pageW - marginX - 8, sigAnchorY);
+
+    doc.setFont('helvetica', 'bold');
     doc.setFontSize(8.8);
-    doc.text((lab.tech_name || 'LAB TECHNOLOGIST').toUpperCase(), marginX + 38, sigAnchorY + 4.2, {
-      align: 'center',
-    });
+    doc.setTextColor(0, 0, 0);
     doc.text(
-      (lab.pathologist_name || 'CONSULTANT PATHOLOGIST').toUpperCase(),
-      pageW - marginX - 38,
+      (lab.tech_name || 'AUTHORIZED SIGNATORY').toUpperCase(),
+      marginX + 41,
       sigAnchorY + 4.2,
       { align: 'center' }
     );
+    doc.text(
+      (lab.pathologist_name || 'AUTHORIZED SIGNATORY').toUpperCase(),
+      pageW - marginX - 41,
+      sigAnchorY + 4.2,
+      { align: 'center' }
+    );
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(51, 65, 85);
+    doc.text('LAB TECHNOLOGIST', marginX + 41, sigAnchorY + 8.3, { align: 'center' });
+    doc.text('CONSULTANT PATHOLOGIST', pageW - marginX - 41, sigAnchorY + 8.3, {
+      align: 'center',
+    });
 
     return doc.output('blob');
   } catch {

@@ -71,6 +71,18 @@ function formatOtpBanner(infoText: string, code: string): string {
   return infoText;
 }
 
+function isTrialLab(labObj: any, planRaw?: string): boolean {
+  if (!labObj && !planRaw) return false;
+  const p = String(planRaw || labObj?.plan || labObj?.plan_tier || "").toLowerCase();
+  const s = String(labObj?.status || labObj?.subscription_status || "").toLowerCase();
+  return (
+    Boolean(labObj?.is_trial) ||
+    p.includes("trial") ||
+    s.includes("trial") ||
+    Number(labObj?.trial_days || 0) > 0
+  );
+}
+
 function extractRegisteredMobile(labObj: any): string {
   if (!labObj || typeof labObj !== "object") return "";
   const candidates = [
@@ -166,13 +178,13 @@ function getOrCreateDeviceId(): string {
   }
 }
 
-function getPlanDeviceLimits(planRaw: string | undefined): {
+function getPlanDeviceLimits(planRaw: string | undefined, labObj?: any): {
   computers: number;
   mobiles: number;
   label: string;
 } {
   const p = String(planRaw || "").toLowerCase();
-  if (p.includes("pro")) {
+  if (p.includes("pro") || isTrialLab(labObj, planRaw)) {
     return {
       computers: 3,
       mobiles: 2,
@@ -349,8 +361,10 @@ export default function LabSaasControls({
   const currentDeviceKind = detectCurrentDeviceKind();
   const currentDeviceLabel = detectCurrentDeviceLabel();
 
-  const effectivePlan = planTier || labData?.plan || labData?.plan_tier;
-  const deviceLimitInfo = getPlanDeviceLimits(effectivePlan);
+  const effectivePlan = isTrialLab(labData, planTier)
+    ? "pro"
+    : planTier || labData?.plan || labData?.plan_tier;
+  const deviceLimitInfo = getPlanDeviceLimits(effectivePlan, labData);
 
   const registeredMobile = extractRegisteredMobile(labData);
   const registeredEmail = extractRegisteredEmail(labData);
@@ -364,13 +378,44 @@ export default function LabSaasControls({
 
   const readDevicesForLab = (labObj: any): TrackedDeviceSession[] => {
     if (typeof window === "undefined" || !labObj) return [];
+    const merged: TrackedDeviceSession[] = [];
+    const pushSession = (item: TrackedDeviceSession) => {
+      if (!item?.deviceId) return;
+      if (!merged.some((d) => d.deviceId === item.deviceId)) {
+        merged.push(item);
+      }
+    };
+
     try {
       const raw = localStorage.getItem(getDeviceStorageKey(labObj));
       const arr = raw ? JSON.parse(raw) : [];
-      return Array.isArray(arr) ? arr : [];
+      if (Array.isArray(arr)) arr.forEach(pushSession);
     } catch {
-      return [];
+      // Ignore storage error
     }
+
+    try {
+      const acct = String(
+        labObj?.username || labObj?.id || labObj?.lab_name || ""
+      ).toLowerCase();
+      const map = JSON.parse(
+        localStorage.getItem("drn_account_devices_v1") || "{}"
+      );
+      const guardList = Array.isArray(map[`lab:${acct}`]) ? map[`lab:${acct}`] : [];
+      for (const g of guardList) {
+        if (!g?.device_id) continue;
+        pushSession({
+          deviceId: g.device_id,
+          label: g.device_label || "Device",
+          kind: g.device_type === "mobile" ? "mobile" : "computer",
+          lastActiveAt: g.last_active_at || new Date().toLocaleString(),
+        });
+      }
+    } catch {
+      // Ignore storage error
+    }
+
+    return merged;
   };
 
   const writeDevicesForLab = (labObj: any, list: TrackedDeviceSession[]) => {
@@ -418,7 +463,8 @@ export default function LabSaasControls({
     }
 
     const limits = getPlanDeviceLimits(
-      planOverride || planTier || labObj.plan || labObj.plan_tier
+      planOverride || planTier || labObj.plan || labObj.plan_tier,
+      labObj
     );
     const list = readDevicesForLab(labObj);
     const existingIdx = list.findIndex((d) => d.deviceId === currentDeviceId);
@@ -468,7 +514,8 @@ export default function LabSaasControls({
     writeDevicesForLab(targetLab, filtered);
 
     const limits = getPlanDeviceLimits(
-      planTier || targetLab.plan || targetLab.plan_tier
+      planTier || targetLab.plan || targetLab.plan_tier,
+      targetLab
     );
     const sameKindCount = filtered.filter(
       (d) => d.kind === currentDeviceKind
@@ -584,15 +631,17 @@ export default function LabSaasControls({
 
         const machineFlag = localStorage.getItem("drn_machine_interface_active");
         if (mergedLab) {
+          const trialMode = isTrialLab(mergedLab, planTier);
           const planLower = String(
             planTier || mergedLab.plan || mergedLab.plan_tier || ""
           ).toLowerCase();
           const statusLower = String(mergedLab.status || "").toLowerCase();
           const unlocked =
-            machineFlag === "1" ||
-            Boolean(mergedLab.machine_interface_active) ||
-            Boolean(mergedLab.machine_interfacing) ||
-            (planLower === "pro" && statusLower !== "inactive");
+            !trialMode &&
+            (machineFlag === "1" ||
+              Boolean(mergedLab.machine_interface_active) ||
+              Boolean(mergedLab.machine_interfacing) ||
+              (planLower === "pro" && statusLower !== "inactive"));
           const hydrated = {
             ...mergedLab,
             machine_interface_active:
@@ -757,10 +806,11 @@ export default function LabSaasControls({
 
   const planLower = String(effectivePlan || "").toLowerCase();
   const isMachineUnlocked = Boolean(
-    labData?.machine_interface_active ||
-      labData?.machine_interfacing ||
-      labData?.machine_interfacing_enabled ||
-      planLower === "pro"
+    !isTrialLab(labData, planTier) &&
+      (labData?.machine_interface_active ||
+        labData?.machine_interfacing ||
+        labData?.machine_interfacing_enabled ||
+        planLower === "pro")
   );
 
   const openPaymentPopup = (
@@ -1409,7 +1459,7 @@ export default function LabSaasControls({
                 </strong>{" "}
                 {String(effectivePlan || "").toLowerCase() !== "pro" && (
                   <span className="text-slate-400">
-                    / {labData?.monthly_limit ?? 500} monthly
+                    / {labData?.monthly_limit ?? 300} monthly
                   </span>
                 )}
               </p>

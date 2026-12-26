@@ -10,11 +10,38 @@ import {
   PatientLabRecord,
 } from '@/lib/labPrintHelpers';
 
+const DEFAULT_TECH_NAME = 'RAJENDRA.D (DMLT)';
+const DEFAULT_PATHOLOGIST_NAME = 'DR. NETHRAVATHI MBBS.MD (PATHOLOGY)';
+
 function getSupabase() {
   return createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || 'https://placeholder.supabase.co',
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || 'placeholder-anon-key'
   );
+}
+
+function readCachedLabBranding(labId?: string): Partial<LabBrandingConfig> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const activeRaw = localStorage.getItem('drn_active_lab');
+    if (activeRaw) {
+      const active = JSON.parse(activeRaw);
+      if (active && (!labId || String(active.id) === String(labId))) {
+        return active;
+      }
+    }
+    const listRaw = localStorage.getItem('drn_saas_labs');
+    if (listRaw) {
+      const list = JSON.parse(listRaw);
+      if (Array.isArray(list) && labId) {
+        const match = list.find((l: any) => String(l?.id) === String(labId));
+        if (match) return match;
+      }
+    }
+  } catch {
+    // Ignore storage parse errors
+  }
+  return {};
 }
 
 function PublicReportContent() {
@@ -28,6 +55,8 @@ function PublicReportContent() {
     lab_name: 'DRN DIAGNOSTIC LABORATORY',
     print_lab_name: 'DRN DIAGNOSTIC LABORATORY',
     address: '',
+    tech_name: DEFAULT_TECH_NAME,
+    pathologist_name: DEFAULT_PATHOLOGIST_NAME,
   });
 
   useEffect(() => {
@@ -52,7 +81,11 @@ function PublicReportContent() {
           return;
         }
 
-        setPatient(row.payload as PatientLabRecord);
+        const payloadObj = row.payload as PatientLabRecord;
+        setPatient(payloadObj);
+
+        const cachedLab = readCachedLabBranding(row.lab_id);
+        let merged: Record<string, any> = { ...cachedLab };
 
         if (row.lab_id) {
           const { data: labRow } = await supabase
@@ -65,15 +98,20 @@ function PublicReportContent() {
             .select('*')
             .eq('id', row.lab_id)
             .maybeSingle();
-          const merged = { ...(profRow || {}), ...(labRow || {}) };
-          if (merged.lab_name) {
-            setLabProfile((prev) => ({
-              ...prev,
-              ...merged,
-              print_lab_name: merged.print_lab_name || merged.lab_name,
-            }));
-          }
+          merged = { ...merged, ...(profRow || {}), ...(labRow || {}) };
         }
+
+        setLabProfile((prev) => ({
+          ...prev,
+          ...merged,
+          lab_name: merged.lab_name || prev.lab_name,
+          print_lab_name: merged.print_lab_name || merged.lab_name || prev.print_lab_name,
+          address: merged.address ?? prev.address,
+          logo_url: merged.logo_url || prev.logo_url,
+          tech_name: String(merged.tech_name || '').trim() || DEFAULT_TECH_NAME,
+          pathologist_name:
+            String(merged.pathologist_name || '').trim() || DEFAULT_PATHOLOGIST_NAME,
+        }));
       } catch {
         setError('Unable to load report right now.');
       } finally {

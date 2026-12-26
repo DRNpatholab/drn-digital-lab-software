@@ -43,12 +43,104 @@ function formatOtpBanner(infoText: string, code: string): string {
   return infoText;
 }
 
+function extractAccountEmail(record: any, fallbackUser?: string): string {
+  const candidates = [
+    record?.email,
+    record?.gmail,
+    record?.contact_email,
+    record?.owner_email,
+    record?.lab_email,
+    record?.admin_email,
+    record?.user_email,
+    fallbackUser,
+  ];
+  for (const val of candidates) {
+    const cleaned = String(val || "").trim();
+    if (cleaned && cleaned.includes("@")) {
+      return cleaned;
+    }
+  }
+  return "";
+}
+
+function isTrialLabRecord(record: any): boolean {
+  if (!record) return false;
+  const status = String(record.status || record.subscription_status || "")
+    .trim()
+    .toLowerCase();
+  const plan = String(record.plan || record.plan_tier || "")
+    .trim()
+    .toLowerCase();
+  return (
+    Boolean(record.is_trial) ||
+    status.includes("trial") ||
+    plan.includes("trial") ||
+    Number(record.trial_days || 0) > 0
+  );
+}
+
+function resolveEffectivePlan(record: any, explicitPlan?: string): string {
+  if (isTrialLabRecord(record)) {
+    return "pro";
+  }
+  const raw = String(
+    explicitPlan || record?.plan || record?.plan_tier || ""
+  ).toLowerCase();
+  return raw.includes("pro") ? "pro" : "starter";
+}
+
+function mergeDeviceLists(
+  accountKey: string,
+  recordDevices: DeviceSessionEntry[]
+): DeviceSessionEntry[] {
+  const storedDevices = getStoredAccountDevices(accountKey);
+  let sessionDevices: DeviceSessionEntry[] = [];
+  if (typeof window !== "undefined") {
+    try {
+      const rawSession = sessionStorage.getItem(
+        `drn_devices_${accountKey}`
+      );
+      if (rawSession) {
+        const parsed = JSON.parse(rawSession);
+        if (Array.isArray(parsed)) sessionDevices = parsed;
+      }
+    } catch {
+      sessionDevices = [];
+    }
+  }
+
+  const combined: DeviceSessionEntry[] = [];
+  for (const list of [recordDevices, storedDevices, sessionDevices]) {
+    for (const item of list) {
+      if (!item || !item.device_id) continue;
+      const existingIdx = combined.findIndex(
+        (d) => d.device_id === item.device_id
+      );
+      if (existingIdx < 0) {
+        combined.push(item);
+      } else {
+        const prev = combined[existingIdx];
+        const prevTime = new Date(prev.last_active_at || 0).getTime();
+        const nextTime = new Date(item.last_active_at || 0).getTime();
+        combined[existingIdx] = {
+          ...prev,
+          ...item,
+          last_active_at:
+            nextTime >= prevTime ? item.last_active_at : prev.last_active_at,
+        };
+      }
+    }
+  }
+  return combined;
+}
+
 export default function HomeLoginPage() {
   const router = useRouter();
   const [stage, setStage] = useState<SplashStage>("black_in");
   const [visibleWords, setVisibleWords] = useState<number>(0);
 
   const [username, setUsername] = useState("");
+  const [rememberedEmail, setRememberedEmail] = useState("");
   const [password, setPassword] = useState("");
   const [keepSignedIn, setKeepSignedIn] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
@@ -56,12 +148,11 @@ export default function HomeLoginPage() {
   const [errorMsg, setErrorMsg] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
 
-  // Device OTP & Active Device Removal state
+  // Device OTP & Active Device Removal state (Gmail OTP only)
   const [pendingDeviceLogin, setPendingDeviceLogin] =
     useState<PendingLoginContext | null>(null);
-  const [deviceOtpChannel, setDeviceOtpChannel] = useState<"mobile" | "email">(
-    "mobile"
-  );
+  const [deviceOtpChannel, setDeviceOtpChannel] = useState<"email">("email");
+  const [deviceOtpEmailInput, setDeviceOtpEmailInput] = useState("");
   const [deviceOtpSent, setDeviceOtpSent] = useState(false);
   const [deviceOtpInput, setDeviceOtpInput] = useState("");
   const [deviceOtpVerified, setDeviceOtpVerified] = useState(false);
@@ -91,8 +182,15 @@ export default function HomeLoginPage() {
   useEffect(() => {
     if (typeof window !== "undefined") {
       const rememberedUser = localStorage.getItem("drn_remembered_username");
+      const savedEmail = localStorage.getItem("drn_remembered_email") || "";
+      if (savedEmail) {
+        setRememberedEmail(savedEmail);
+      }
       if (rememberedUser) {
         setUsername(rememberedUser);
+        setKeepSignedIn(true);
+      } else if (savedEmail) {
+        setUsername(savedEmail);
         setKeepSignedIn(true);
       }
     }
@@ -126,12 +224,21 @@ export default function HomeLoginPage() {
     return () => timers.forEach(clearTimeout);
   }, []);
 
-  const persistRememberedUser = (rawUser: string) => {
+  const persistRememberedUser = (rawUser: string, resolvedEmail?: string) => {
     if (typeof window === "undefined") return;
     if (keepSignedIn) {
       localStorage.setItem("drn_remembered_username", rawUser);
+      const emailToSave = (
+        resolvedEmail || (rawUser.includes("@") ? rawUser : "")
+      ).trim();
+      if (emailToSave) {
+        localStorage.setItem("drn_remembered_email", emailToSave);
+        setRememberedEmail(emailToSave);
+      }
     } else {
       localStorage.removeItem("drn_remembered_username");
+      localStorage.removeItem("drn_remembered_email");
+      setRememberedEmail("");
     }
   };
 
@@ -143,6 +250,73 @@ export default function HomeLoginPage() {
       document.cookie = `drn_role=super_admin; path=/; max-age=${maxAge}; SameSite=Lax`;
     }
     router.replace("/admin");
+  };
+
+  const persistAccountEmailFallback = async (
+    ctx: PendingLoginContext,
+    emailValue: string
+  ) => {
+    const clean = emailValue.trim();
+    if (!clean || !clean.includes("@")) return;
+    if (typeof window !== "undefined") {
+      try {
+        if (keepSignedIn) {
+          localStorage.setItem("drn_remembered_email", clean);
+        }
+        setRememberedEmail(clean);
+
+        if (ctx.role === "lab") {
+          const cached = JSON.parse(
+            localStorage.getItem("drn_saas_labs") || "[]"
+          );
+          if (Array.isArray(cached)) {
+            const updated = cached.map((l: any) =>
+              l.id === ctx.record?.id || l.username === ctx.record?.username
+                ? { ...l, email: clean, gmail: clean }
+                : l
+            );
+            localStorage.setItem("drn_saas_labs", JSON.stringify(updated));
+          }
+        } else {
+          const cachedB2B = JSON.parse(
+            localStorage.getItem("drn_b2b_partners") || "[]"
+          );
+          if (Array.isArray(cachedB2B)) {
+            const updatedB2B = cachedB2B.map((b: any) =>
+              b.id === ctx.record?.id ||
+              (b.b2b_username || b.username) ===
+                (ctx.record?.b2b_username || ctx.record?.username)
+                ? { ...b, email: clean, gmail: clean }
+                : b
+            );
+            localStorage.setItem(
+              "drn_b2b_partners",
+              JSON.stringify(updatedB2B)
+            );
+          }
+        }
+      } catch {
+        // Ignore cache write errors
+      }
+    }
+
+    if (ctx.record?.id && !String(ctx.record.id).startsWith("LAB-")) {
+      try {
+        if (ctx.role === "lab") {
+          await supabase
+            .from("labs")
+            .update({ email: clean })
+            .eq("id", ctx.record.id);
+        } else if (!String(ctx.record.id).startsWith("local-")) {
+          await supabase
+            .from("b2b_partners")
+            .update({ email: clean })
+            .eq("id", ctx.record.id);
+        }
+      } catch {
+        // Ignore if column/RLS not yet configured
+      }
+    }
   };
 
   const finalizeSessionAfterDeviceCheck = async (
@@ -177,11 +351,35 @@ export default function HomeLoginPage() {
           ];
 
     saveStoredAccountDevices(ctx.accountKey, updatedDevices);
+    if (typeof window !== "undefined") {
+      try {
+        sessionStorage.setItem(
+          `drn_devices_${ctx.accountKey}`,
+          JSON.stringify(updatedDevices)
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
     const maxAge = keepSignedIn ? 60 * 60 * 24 * 30 : 60 * 60 * 12;
+    const savedEmail = extractAccountEmail(ctx.record, ctx.email);
+    if (savedEmail && keepSignedIn && typeof window !== "undefined") {
+      localStorage.setItem("drn_remembered_email", savedEmail);
+      setRememberedEmail(savedEmail);
+    }
 
     if (ctx.role === "lab") {
+      const trialActive = isTrialLabRecord(ctx.record);
+      const effectivePlan = resolveEffectivePlan(ctx.record, ctx.plan);
       const normalizedLab = normalizeLabMonthlyUsage({
         ...ctx.record,
+        email: savedEmail || ctx.record?.email || "",
+        plan: effectivePlan,
+        plan_tier: effectivePlan,
+        trial_pro_enabled: trialActive ? true : ctx.record?.trial_pro_enabled,
+        machine_interface_unlocked: false,
+        machine_interface_addon: false,
         active_devices: updatedDevices,
       });
       localStorage.setItem("drn_active_lab", JSON.stringify(normalizedLab));
@@ -199,7 +397,11 @@ export default function HomeLoginPage() {
       }
       router.replace("/lab");
     } else {
-      const updatedB2B = { ...ctx.record, active_devices: updatedDevices };
+      const updatedB2B = {
+        ...ctx.record,
+        email: savedEmail || ctx.record?.email || "",
+        active_devices: updatedDevices,
+      };
       localStorage.setItem("drn_active_b2b", JSON.stringify(updatedB2B));
       sessionStorage.setItem(
         "drn_active_b2b_partner",
@@ -219,27 +421,19 @@ export default function HomeLoginPage() {
     email?: string;
   }) => {
     const devInfo = getCurrentDeviceInfo();
-    const storedDevices = getStoredAccountDevices(params.accountKey);
     const recordDevices: DeviceSessionEntry[] = Array.isArray(
       params.record?.active_devices
     )
       ? params.record.active_devices
       : [];
 
-    const combinedDevices: DeviceSessionEntry[] = [...storedDevices];
-    for (const rd of recordDevices) {
-      if (!combinedDevices.some((cd) => cd.device_id === rd.device_id)) {
-        combinedDevices.push(rd);
-      }
-    }
+    const combinedDevices = mergeDeviceLists(params.accountKey, recordDevices);
 
     const isKnownDevice = combinedDevices.some(
       (d) => d.device_id === devInfo.device_id
     );
 
-    const effectivePlanStr = String(
-      params.plan || params.record?.plan || params.record?.plan_tier || ""
-    );
+    const effectivePlanStr = resolveEffectivePlan(params.record, params.plan);
     const limits = getPlanDeviceLimits(effectivePlanStr);
     const sameTypeCount = combinedDevices.filter(
       (d) =>
@@ -265,12 +459,13 @@ export default function HomeLoginPage() {
     }
 
     const cleanMobile = String(params.mobile || "").trim();
-    const cleanEmail = String(params.email || "").trim();
-    const defaultChannel: "mobile" | "email" = cleanMobile
-      ? "mobile"
-      : "email";
-    const defaultDest =
-      defaultChannel === "mobile" ? cleanMobile : cleanEmail;
+    const cleanEmail = extractAccountEmail(
+      params.record,
+      params.email ||
+        (typeof window !== "undefined"
+          ? localStorage.getItem("drn_remembered_email") || ""
+          : "")
+    );
 
     const ctx: PendingLoginContext = {
       ...params,
@@ -283,63 +478,67 @@ export default function HomeLoginPage() {
     };
 
     setPendingDeviceLogin(ctx);
-    setDeviceOtpChannel(defaultChannel);
+    setDeviceOtpChannel("email");
+    setDeviceOtpEmailInput(cleanEmail);
     setDeviceOtpInput("");
     setDeviceOtpVerified(false);
     setRemovableDevices(combinedDevices);
 
-    if (defaultDest) {
+    if (cleanEmail) {
       const sent = await dispatchAccountOtp({
         accountKey: params.accountKey,
-        channel: defaultChannel,
-        destination: defaultDest,
+        channel: "email",
+        destination: cleanEmail,
         purpose: limitExceeded ? "DEVICE_LIMIT_OVERRIDE" : "NEW_DEVICE_LOGIN",
       });
       setDeviceOtpSent(true);
       setInfoMsg(
         limitExceeded
-          ? `${
-              effectivePlanStr.toLowerCase().includes("pro")
-                ? "Pro Lab allows max 3 computers and 2 mobiles."
-                : "Simple Lab allows max 1 computer and 1 mobile."
-            } ${formatOtpBanner(
+          ? `Pro Lab allows max 3 computers and 2 mobiles. ${formatOtpBanner(
               sent.infoText,
               sent.code
-            )} Verify OTP and remove a logged-in device below to continue.`
+            )} Verify Gmail OTP and remove a logged-in device below to continue.`
           : `New device detected (${devInfo.device_label}). ${formatOtpBanner(
               sent.infoText,
               sent.code
-            )} Verify OTP to complete login.`
+            )} Verify Gmail OTP to complete login.`
       );
     } else {
       setDeviceOtpSent(false);
       setInfoMsg(
         limitExceeded
-          ? "Device limit reached. Select an OTP channel above or contact admin to update registered contact details."
-          : `New device detected (${devInfo.device_label}). Select Mobile or Gmail OTP above.`
+          ? "Device limit reached. Enter a Gmail address below to send OTP and remove a logged-in device."
+          : `New device detected (${devInfo.device_label}). Enter a Gmail address below to send OTP.`
       );
     }
   };
 
-  const handleSendDeviceOtp = async (channel: "mobile" | "email") => {
+  const handleSendDeviceOtp = async (channel: "email") => {
     if (!pendingDeviceLogin) return;
     setDeviceOtpChannel(channel);
-    const dest =
-      channel === "mobile"
-        ? pendingDeviceLogin.mobile || ""
-        : pendingDeviceLogin.email || "";
-    if (!dest.trim()) {
+    const dest = (
+      deviceOtpEmailInput ||
+      pendingDeviceLogin.email ||
+      ""
+    ).trim();
+    if (!dest || !dest.includes("@")) {
       setErrorMsg(
-        `No registered ${
-          channel === "mobile" ? "mobile number" : "email (Gmail)"
-        } found for this account. Try the other option.`
+        "Enter a valid Gmail address below, then click Gmail OTP to send the code."
       );
       return;
     }
     setErrorMsg("");
+    const updatedCtx: PendingLoginContext = {
+      ...pendingDeviceLogin,
+      email: dest,
+      record: { ...pendingDeviceLogin.record, email: dest, gmail: dest },
+    };
+    setPendingDeviceLogin(updatedCtx);
+    await persistAccountEmailFallback(updatedCtx, dest);
+
     const sent = await dispatchAccountOtp({
-      accountKey: pendingDeviceLogin.accountKey,
-      channel,
+      accountKey: updatedCtx.accountKey,
+      channel: "email",
       destination: dest,
       purpose: "DEVICE_LOGIN_OTP",
     });
@@ -420,6 +619,7 @@ export default function HomeLoginPage() {
         ["admin", "master", "drn_master"].includes(cleanLower);
 
       if (isAdminId && cleanPass === expectedAdminPass) {
+        persistRememberedUser(cleanUser, allowedAdminEmail);
         activateMasterAdminSession();
         return;
       }
@@ -461,6 +661,8 @@ export default function HomeLoginPage() {
       }
 
       if (matchedB2B) {
+        const b2bEmail = extractAccountEmail(matchedB2B, cleanUser);
+        persistRememberedUser(cleanUser, b2bEmail);
         await evaluateDeviceAccess({
           role: "b2b",
           accountKey: `b2b:${String(
@@ -472,7 +674,7 @@ export default function HomeLoginPage() {
           record: matchedB2B,
           plan: "pro",
           mobile: matchedB2B.phone || matchedB2B.mobile || "",
-          email: matchedB2B.email || matchedB2B.gmail || "",
+          email: b2bEmail,
         });
         return;
       }
@@ -516,19 +718,23 @@ export default function HomeLoginPage() {
 
       if (matchedLab) {
         const normalized = normalizeLabMonthlyUsage(matchedLab);
-        const effectivePlan =
-          normalized.plan === "pro" || normalized.plan_tier === "pro"
-            ? "pro"
-            : "starter";
+        const effectivePlan = resolveEffectivePlan(normalized);
+        const labEmail = extractAccountEmail(normalized, cleanUser);
+        persistRememberedUser(cleanUser, labEmail);
         await evaluateDeviceAccess({
           role: "lab",
           accountKey: `lab:${String(
             normalized.username || cleanUser
           ).toLowerCase()}`,
-          record: normalized,
+          record: {
+            ...normalized,
+            plan: effectivePlan,
+            plan_tier: effectivePlan,
+            machine_interface_unlocked: false,
+          },
           plan: effectivePlan,
           mobile: normalized.phone || normalized.mobile || "",
-          email: normalized.email || normalized.gmail || "",
+          email: labEmail,
         });
         return;
       }
@@ -546,6 +752,8 @@ export default function HomeLoginPage() {
             authData.user.app_metadata?.role ||
             authData.user.user_metadata?.role;
 
+          persistRememberedUser(cleanUser, cleanUser);
+
           if (metaRole === "super_admin") {
             activateMasterAdminSession();
             return;
@@ -561,12 +769,18 @@ export default function HomeLoginPage() {
             });
             return;
           }
-          const payload = { email: cleanUser, id: authData.user.id };
+          const payload = {
+            email: cleanUser,
+            id: authData.user.id,
+            plan: "pro",
+            is_trial: true,
+            machine_interface_unlocked: false,
+          };
           await evaluateDeviceAccess({
             role: "lab",
             accountKey: `lab:${cleanLower}`,
             record: payload,
-            plan: "starter",
+            plan: "pro",
             email: cleanUser,
           });
           return;
@@ -649,7 +863,7 @@ export default function HomeLoginPage() {
 
       if (foundB2B) {
         const mobile = String(foundB2B.phone || foundB2B.mobile || "").trim();
-        const email = String(foundB2B.email || foundB2B.gmail || "").trim();
+        const email = extractAccountEmail(foundB2B);
         if (!mobile && !email) {
           setErrorMsg(
             "No registered mobile number or Gmail found on this B2B account. Contact your Lab."
@@ -674,7 +888,7 @@ export default function HomeLoginPage() {
 
       if (foundLab) {
         const mobile = String(foundLab.phone || foundLab.mobile || "").trim();
-        const email = String(foundLab.email || foundLab.gmail || "").trim();
+        const email = extractAccountEmail(foundLab);
         if (!mobile && !email) {
           setErrorMsg(
             "No registered mobile number or Gmail found on this lab account. Contact Master Admin."
@@ -955,8 +1169,8 @@ export default function HomeLoginPage() {
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <h2 className="text-xs font-bold uppercase tracking-wide text-amber-300">
                 {pendingDeviceLogin.requiresDeviceRemoval
-                  ? "Device Limit — OTP & Remove Device"
-                  : "New Device OTP Verification"}
+                  ? "Device Limit — Gmail OTP & Remove Device"
+                  : "New Device Gmail OTP Verification"}
               </h2>
               <button
                 type="button"
@@ -971,21 +1185,22 @@ export default function HomeLoginPage() {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleSendDeviceOtp("mobile")}
-                className={`rounded-lg py-2 text-xs font-semibold border ${
-                  deviceOtpChannel === "mobile"
-                    ? "bg-[#1593db] border-[#1593db] text-white"
-                    : "bg-[#0d1217] border-slate-800 text-slate-300"
-                }`}
-              >
-                Mobile OTP{" "}
-                {pendingDeviceLogin.mobile
-                  ? `(${maskContactTarget("mobile", pendingDeviceLogin.mobile)})`
-                  : "(Not Set)"}
-              </button>
+            {!pendingDeviceLogin.email && (
+              <div>
+                <label className="block text-[11px] font-medium text-amber-300 mb-1">
+                  Enter Gmail for OTP (saved automatically)
+                </label>
+                <input
+                  type="email"
+                  value={deviceOtpEmailInput}
+                  onChange={(e) => setDeviceOtpEmailInput(e.target.value)}
+                  placeholder="yourlab@gmail.com"
+                  className="w-full rounded-lg border border-slate-800 bg-[#0d1217] px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:border-[#1593db] focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2">
               <button
                 type="button"
                 onClick={() => handleSendDeviceOtp("email")}
@@ -998,7 +1213,9 @@ export default function HomeLoginPage() {
                 Gmail OTP{" "}
                 {pendingDeviceLogin.email
                   ? `(${maskContactTarget("email", pendingDeviceLogin.email)})`
-                  : "(Not Set)"}
+                  : deviceOtpEmailInput.includes("@")
+                  ? `(${maskContactTarget("email", deviceOtpEmailInput)})`
+                  : "(Enter Gmail Above)"}
               </button>
             </div>
 
@@ -1014,8 +1231,8 @@ export default function HomeLoginPage() {
                   }
                   placeholder={
                     deviceOtpSent
-                      ? "Enter 6-digit OTP"
-                      : "Click Mobile/Gmail OTP above & enter code"
+                      ? "Enter 6-digit Gmail OTP"
+                      : "Click Gmail OTP above & enter code"
                   }
                   className="w-full rounded-lg border border-slate-800 bg-[#0d1217] px-4 py-2.5 text-center text-base font-bold tracking-widest text-white focus:border-[#1593db] focus:outline-none"
                 />
@@ -1222,6 +1439,23 @@ export default function HomeLoginPage() {
                 className="w-full rounded-lg border border-slate-800 bg-[#0d1217] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#1593db] focus:outline-none"
                 autoComplete="username"
               />
+              {rememberedEmail && (
+                <div className="mt-1.5 flex items-center justify-between text-[11px] text-sky-400/90">
+                  <span className="truncate">
+                    Saved Gmail: {rememberedEmail}
+                  </span>
+                  {username.trim().toLowerCase() !==
+                    rememberedEmail.toLowerCase() && (
+                    <button
+                      type="button"
+                      onClick={() => setUsername(rememberedEmail)}
+                      className="ml-2 shrink-0 underline hover:text-sky-300"
+                    >
+                      Use Gmail
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div>
