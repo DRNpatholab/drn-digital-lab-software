@@ -66,10 +66,46 @@ export interface PatientLabRecord {
   created_at: string;
 }
 
+export interface ActiveSignatory {
+  role: string;
+  name: string;
+  sig: string;
+}
+
 interface ReportRenderEntry {
   kind: 'dept' | 'panel' | 'param' | 'note' | 'spacer';
   html: string;
   weight: number;
+}
+
+function getActiveSignatories(lab: LabBrandingConfig): ActiveSignatory[] {
+  const candidates: ActiveSignatory[] = [
+    {
+      role: 'LAB TECHNOLOGIST',
+      name: (lab.tech_name || '').trim(),
+      sig: (lab.tech_signature_url || '').trim(),
+    },
+    {
+      role: 'CONSULTANT PATHOLOGIST',
+      name: (lab.pathologist_name || '').trim(),
+      sig: (lab.pathologist_signature_url || '').trim(),
+    },
+    {
+      role: 'MICROBIOLOGIST',
+      name: (lab.microbiologist_name || '').trim(),
+      sig: (lab.microbiologist_signature_url || '').trim(),
+    },
+    {
+      role: 'BIOCHEMIST',
+      name: (lab.biochemist_name || '').trim(),
+      sig: (lab.biochemist_signature_url || '').trim(),
+    },
+  ];
+
+  const active = candidates.filter((s) => s.name.length > 0 || s.sig.length > 0);
+  if (active.length > 0) return active;
+
+  return [{ role: 'LAB TECHNOLOGIST', name: 'AUTHORIZED SIGNATORY', sig: '' }];
 }
 
 function escapeHtml(str: string | undefined | null): string {
@@ -452,7 +488,11 @@ async function buildDirectPdfBlob(
     const [titleR, titleG, titleB] = hexToRgbTuple(lab.lab_name_color);
     const pdfTitleFont = mapPdfFontFamily(lab.lab_name_font);
 
-    const logoDataUrl = withLetterhead ? await loadImageAsDataUrl(lab.logo_url) : '';
+    const activeSignatories = getActiveSignatories(lab);
+    const [logoDataUrl, ...sigDataUrls] = await Promise.all([
+      withLetterhead ? loadImageAsDataUrl(lab.logo_url) : Promise.resolve(''),
+      ...activeSignatories.map((s) => (s.sig ? loadImageAsDataUrl(s.sig) : Promise.resolve(''))),
+    ]);
 
     const sampleCollectionDateTime = formatExactDayDateTime(
       patient.sample_collected_at || patient.created_at,
@@ -561,69 +601,85 @@ async function buildDirectPdfBlob(
         y = 50.8;
       }
 
-      const boxH = 21;
+      const boxH = 22.5;
       doc.setFillColor(248, 250, 252);
       doc.setDrawColor(0, 0, 0);
       doc.setLineWidth(0.35);
       doc.rect(marginX, y, contentW, boxH, 'FD');
 
+      const qrZoneW = 28;
+      const textMaxW = contentW - qrZoneW - 6;
+
       const drawLabeledValue = (
         label: string,
         value: string,
         x: number,
-        baselineY: number
+        baselineY: number,
+        maxRightX: number
       ) => {
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(10.5);
+        doc.setFontSize(9.2);
         doc.setTextColor(0, 0, 0);
         doc.text(label, x, baselineY);
         const labelW = doc.getTextWidth(label);
 
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(10.5);
+        doc.setFontSize(9.2);
         doc.setTextColor(30, 41, 59);
-        doc.text(value, x + labelW + 1.5, baselineY);
+        const availW = Math.max(12, maxRightX - (x + labelW + 1.5));
+        const clipped = doc.splitTextToSize(value, availW)[0] || '';
+        doc.text(clipped, x + labelW + 1.5, baselineY);
       };
 
+      const col1X = marginX + 2.5;
+      const col2X = marginX + 76;
+      const col1EndX = col2X - 2;
+      const col2EndX = marginX + textMaxW;
+
       drawLabeledValue(
-        'PATIENT NAME:',
+        'PATIENT:',
         `${patient.title} ${patient.patient_name}`.toUpperCase(),
-        marginX + 3,
-        y + 5.5
+        col1X,
+        y + 5.8,
+        col1EndX
       );
-      drawLabeledValue('REG / LAB ID:', `${patient.reg_no}`.toUpperCase(), marginX + 86, y + 5.5);
+      drawLabeledValue('REG / LAB ID:', `${patient.reg_no}`.toUpperCase(), col2X, y + 5.8, col2EndX);
 
       drawLabeledValue(
-        'AGE / GENDER:',
+        'AGE / SEX:',
         `${patient.age} ${patient.age_unit} / ${patient.gender}`.toUpperCase(),
-        marginX + 3,
-        y + 11.2
+        col1X,
+        y + 11.8,
+        col1EndX
       );
       drawLabeledValue(
-        'SAMPLE COLLECTION:',
+        'COLLECTED:',
         `${sampleCollectionDateTime}`.toUpperCase(),
-        marginX + 86,
-        y + 11.2
+        col2X,
+        y + 11.8,
+        col2EndX
       );
 
       drawLabeledValue(
-        'REFERRED BY:',
+        'REF. BY:',
         `${patient.referring_doctor || 'SELF'}`.toUpperCase(),
-        marginX + 3,
-        y + 16.9
+        col1X,
+        y + 17.8,
+        col1EndX
       );
-      drawLabeledValue('REPORT DATE:', `${reportDateTime}`.toUpperCase(), marginX + 86, y + 16.9);
+      drawLabeledValue('REPORTED:', `${reportDateTime}`.toUpperCase(), col2X, y + 17.8, col2EndX);
 
+      const qrX = pageW - marginX - 23.5;
       if (qrDataUrl) {
         try {
-          doc.addImage(qrDataUrl, 'PNG', pageW - marginX - 27, y + 2, 11.5, 11.5);
+          doc.addImage(qrDataUrl, 'PNG', qrX, y + 1.8, 12.5, 12.5);
         } catch {
           // Ignore
         }
       }
       if (barcodeDataUrl) {
         try {
-          doc.addImage(barcodeDataUrl, 'PNG', pageW - marginX - 29, y + 14.8, 21, 4.2);
+          doc.addImage(barcodeDataUrl, 'PNG', pageW - marginX - 27.5, y + 15.3, 25.5, 5.2);
         } catch {
           // Ignore
         }
@@ -675,7 +731,6 @@ async function buildDirectPdfBlob(
       return y + 9.2;
     };
 
-    // Fill down to ~1 inch above the footer on non-final pages
     const bottomLimitY = pageH - 25.4;
     let simPage = 1;
     let simY = drawPageHeaderAndFooter(1, 1);
@@ -694,7 +749,7 @@ async function buildDirectPdfBlob(
       const keepWithNext = it.type === 'dept' || it.type === 'panel' ? 6.9 : 0;
       if (simY + h + keepWithNext > bottomLimitY) {
         simPage++;
-        simY = (withLetterhead ? 49 : 83) + h;
+        simY = (withLetterhead ? 50.5 : 84.5) + h;
       } else {
         simY += h;
       }
@@ -790,7 +845,6 @@ async function buildDirectPdfBlob(
       }
     }
 
-    // Immediate END OF REPORT + divider line right after the last row, with signature + role block intact
     const neededEndSpace = 48;
     if (y + neededEndSpace > pageH - 18) {
       startNewPage();
@@ -806,32 +860,33 @@ async function buildDirectPdfBlob(
     doc.line(marginX, y + 5, pageW - marginX, y + 5);
 
     const sigAnchorY = y + 32;
-    doc.setLineWidth(0.35);
-    doc.line(marginX + 8, sigAnchorY, marginX + 74, sigAnchorY);
-    doc.line(pageW - marginX - 74, sigAnchorY, pageW - marginX - 8, sigAnchorY);
+    const slotW = contentW / activeSignatories.length;
+    activeSignatories.forEach((s, idx) => {
+      const centerX = marginX + slotW * idx + slotW / 2;
+      const lineW = Math.min(66, slotW - 14);
+      const img = sigDataUrls[idx];
+      if (img) {
+        try {
+          doc.addImage(img, centerX - 18, sigAnchorY - 17, 36, 15);
+        } catch {
+          // Ignore
+        }
+      }
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.35);
+      doc.line(centerX - lineW / 2, sigAnchorY, centerX + lineW / 2, sigAnchorY);
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.8);
-    doc.setTextColor(0, 0, 0);
-    doc.text(
-      (lab.tech_name || 'AUTHORIZED SIGNATORY').toUpperCase(),
-      marginX + 41,
-      sigAnchorY + 4.2,
-      { align: 'center' }
-    );
-    doc.text(
-      (lab.pathologist_name || 'AUTHORIZED SIGNATORY').toUpperCase(),
-      pageW - marginX - 41,
-      sigAnchorY + 4.2,
-      { align: 'center' }
-    );
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.8);
+      doc.setTextColor(0, 0, 0);
+      doc.text((s.name || 'AUTHORIZED SIGNATORY').toUpperCase(), centerX, sigAnchorY + 4.2, {
+        align: 'center',
+      });
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.8);
-    doc.setTextColor(51, 65, 85);
-    doc.text('LAB TECHNOLOGIST', marginX + 41, sigAnchorY + 8.3, { align: 'center' });
-    doc.text('CONSULTANT PATHOLOGIST', pageW - marginX - 41, sigAnchorY + 8.3, {
-      align: 'center',
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.8);
+      doc.setTextColor(51, 65, 85);
+      doc.text(s.role, centerX, sigAnchorY + 8.3, { align: 'center' });
     });
 
     return doc.output('blob');
@@ -1040,7 +1095,6 @@ export function buildA4ReportHtml(
     });
   });
 
-  // Fill pages down to ~1 inch above the footer without cutting mid-page
   const MAX_PAGE_WEIGHT = 23.5;
   const pages: ReportRenderEntry[][] = [];
   let currentPage: ReportRenderEntry[] = [];
@@ -1078,28 +1132,7 @@ export function buildA4ReportHtml(
     pages.push([]);
   }
 
-  const signatories: Array<{ role: string; name?: string; sig?: string }> = [
-    { role: 'LAB TECHNOLOGIST', name: lab.tech_name, sig: lab.tech_signature_url },
-    {
-      role: 'CONSULTANT PATHOLOGIST',
-      name: lab.pathologist_name,
-      sig: lab.pathologist_signature_url,
-    },
-  ];
-  if (lab.microbiologist_name || lab.microbiologist_signature_url) {
-    signatories.push({
-      role: 'MICROBIOLOGIST',
-      name: lab.microbiologist_name,
-      sig: lab.microbiologist_signature_url,
-    });
-  }
-  if (lab.biochemist_name || lab.biochemist_signature_url) {
-    signatories.push({
-      role: 'BIOCHEMIST',
-      name: lab.biochemist_name,
-      sig: lab.biochemist_signature_url,
-    });
-  }
+  const signatories = getActiveSignatories(lab);
 
   const sigColumnsHtml = signatories
     .map(

@@ -1530,49 +1530,57 @@ export default function ClientLabPortal() {
           );
 
           const baseName = combined.lab_name || initialLabName || '';
-          setLabProfile({
-            lab_name: localBranding.lab_name || baseName,
+          const cloudBranding: LabBrandingConfig = {
+            lab_name: baseName,
             print_lab_name:
-              localBranding.print_lab_name || combined.print_lab_name || baseName,
+              combined.print_lab_name ?? localBranding.print_lab_name ?? baseName,
             lab_name_font:
-              localBranding.lab_name_font ||
-              combined.lab_name_font ||
+              combined.lab_name_font ??
+              localBranding.lab_name_font ??
               'Arial, Helvetica, sans-serif',
             lab_name_color:
-              localBranding.lab_name_color || combined.lab_name_color || '#1e3a8a',
-            address: localBranding.address || combined.address || '',
-            phone: localBranding.phone || combined.phone || '',
-            email: localBranding.email || combined.email || '',
-            logo_url: localBranding.logo_url || combined.logo_url || '',
-            iso_logo_url: localBranding.iso_logo_url || combined.iso_logo_url || '',
+              combined.lab_name_color ?? localBranding.lab_name_color ?? '#1e3a8a',
+            address: combined.address ?? localBranding.address ?? '',
+            phone: combined.phone ?? localBranding.phone ?? '',
+            email: combined.email ?? localBranding.email ?? '',
+            logo_url: combined.logo_url ?? localBranding.logo_url ?? '',
+            iso_logo_url: combined.iso_logo_url ?? localBranding.iso_logo_url ?? '',
             timings_mon_sat:
-              localBranding.timings_mon_sat ||
-              combined.timings_mon_sat ||
+              combined.timings_mon_sat ??
+              localBranding.timings_mon_sat ??
               '7:30 AM – 8:30 PM',
             timings_sunday:
-              localBranding.timings_sunday || combined.timings_sunday || '8:00 AM – 1:00 PM',
-            tech_name: localBranding.tech_name || combined.tech_name || '',
+              combined.timings_sunday ??
+              localBranding.timings_sunday ??
+              '8:00 AM – 1:00 PM',
+            tech_name: combined.tech_name ?? localBranding.tech_name ?? '',
             tech_signature_url:
-              localBranding.tech_signature_url || combined.tech_signature_url || '',
+              combined.tech_signature_url ?? localBranding.tech_signature_url ?? '',
             pathologist_name:
-              localBranding.pathologist_name || combined.pathologist_name || '',
+              combined.pathologist_name ?? localBranding.pathologist_name ?? '',
             pathologist_signature_url:
-              localBranding.pathologist_signature_url ||
-              combined.pathologist_signature_url ||
+              combined.pathologist_signature_url ??
+              localBranding.pathologist_signature_url ??
               '',
             microbiologist_name:
-              localBranding.microbiologist_name || combined.microbiologist_name || '',
+              combined.microbiologist_name ?? localBranding.microbiologist_name ?? '',
             microbiologist_signature_url:
-              localBranding.microbiologist_signature_url ||
-              combined.microbiologist_signature_url ||
+              combined.microbiologist_signature_url ??
+              localBranding.microbiologist_signature_url ??
               '',
             biochemist_name:
-              localBranding.biochemist_name || combined.biochemist_name || '',
+              combined.biochemist_name ?? localBranding.biochemist_name ?? '',
             biochemist_signature_url:
-              localBranding.biochemist_signature_url ||
-              combined.biochemist_signature_url ||
+              combined.biochemist_signature_url ??
+              localBranding.biochemist_signature_url ??
               '',
-          });
+          };
+
+          setLabProfile(cloudBranding);
+          safeSetLocalStorage(
+            tenantKey('drn_lab_branding_v1', effectiveLookupId || userUsername || 'default'),
+            JSON.stringify(cloudBranding)
+          );
         }
 
         if (effectiveLookupId && !String(effectiveLookupId).startsWith('LAB-')) {
@@ -2848,6 +2856,9 @@ export default function ClientLabPortal() {
           phone: nextProfile.phone,
           email: nextProfile.email,
           logo_url: nextProfile.logo_url,
+          iso_logo_url: nextProfile.iso_logo_url,
+          timings_mon_sat: nextProfile.timings_mon_sat,
+          timings_sunday: nextProfile.timings_sunday,
           tech_name: nextProfile.tech_name,
           tech_signature_url: nextProfile.tech_signature_url,
           pathologist_name: nextProfile.pathologist_name,
@@ -2857,12 +2868,30 @@ export default function ClientLabPortal() {
           biochemist_name: nextProfile.biochemist_name,
           biochemist_signature_url: nextProfile.biochemist_signature_url,
         };
-        await supabase.from('labs').update(updatePayload).eq('id', labId);
-        await supabase.from('lab_profiles').update(updatePayload).eq('id', labId);
+
+        const [labsRes, profileRes] = await Promise.all([
+          supabase.from('labs').update(updatePayload).eq('id', labId),
+          supabase.from('lab_profiles').update(updatePayload).eq('id', labId),
+        ]);
+
+        if (labsRes.error || profileRes.error) {
+          const errMsg = [
+            labsRes.error ? `labs: ${labsRes.error.message}` : null,
+            profileRes.error ? `lab_profiles: ${profileRes.error.message}` : null,
+          ]
+            .filter(Boolean)
+            .join(' | ');
+          setStatusBanner({
+            type: 'err',
+            text: `Cloud sync error — ${errMsg}`,
+          });
+          return;
+        }
       }
+
       setStatusBanner({
         type: 'ok',
-        text: 'Saved Lab Name, Font Style, Color, Crisp Logo, Timings & Signatures!',
+        text: 'Saved Lab Name, Font Style, Color, Crisp Logo, ISO Logo, Timings & Signatures!',
       });
     } catch (err: any) {
       setStatusBanner({ type: 'err', text: err.message || 'Saved locally' });
@@ -6287,21 +6316,38 @@ export default function ClientLabPortal() {
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
                           <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-bold text-blue-300">
                                 Lab Technologist
                               </span>
-                              {labProfile.tech_signature_url && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLabProfile({ ...labProfile, tech_signature_url: '' })
-                                  }
-                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                                >
-                                  Delete Signature
-                                </button>
-                              )}
+                              <div className="flex items-center gap-1.5">
+                                {labProfile.tech_signature_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({ ...labProfile, tech_signature_url: '' })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                  >
+                                    Delete Sig
+                                  </button>
+                                )}
+                                {(labProfile.tech_name || labProfile.tech_signature_url) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        tech_name: '',
+                                        tech_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-rose-950 border border-rose-500/80 text-[11px] font-bold text-rose-200 hover:bg-rose-900"
+                                  >
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <input
                               type="text"
@@ -6328,21 +6374,42 @@ export default function ClientLabPortal() {
                           </div>
 
                           <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-bold text-blue-300">
                                 Consultant Pathologist
                               </span>
-                              {labProfile.pathologist_signature_url && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLabProfile({ ...labProfile, pathologist_signature_url: '' })
-                                  }
-                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                                >
-                                  Delete Signature
-                                </button>
-                              )}
+                              <div className="flex items-center gap-1.5">
+                                {labProfile.pathologist_signature_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        pathologist_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                  >
+                                    Delete Sig
+                                  </button>
+                                )}
+                                {(labProfile.pathologist_name ||
+                                  labProfile.pathologist_signature_url) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        pathologist_name: '',
+                                        pathologist_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-rose-950 border border-rose-500/80 text-[11px] font-bold text-rose-200 hover:bg-rose-900"
+                                  >
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <input
                               type="text"
@@ -6371,24 +6438,42 @@ export default function ClientLabPortal() {
                           </div>
 
                           <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-bold text-blue-300">
                                 Microbiologist (Optional)
                               </span>
-                              {labProfile.microbiologist_signature_url && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLabProfile({
-                                      ...labProfile,
-                                      microbiologist_signature_url: '',
-                                    })
-                                  }
-                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                                >
-                                  Delete Signature
-                                </button>
-                              )}
+                              <div className="flex items-center gap-1.5">
+                                {labProfile.microbiologist_signature_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        microbiologist_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                  >
+                                    Delete Sig
+                                  </button>
+                                )}
+                                {(labProfile.microbiologist_name ||
+                                  labProfile.microbiologist_signature_url) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        microbiologist_name: '',
+                                        microbiologist_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-rose-950 border border-rose-500/80 text-[11px] font-bold text-rose-200 hover:bg-rose-900"
+                                  >
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <input
                               type="text"
@@ -6420,21 +6505,42 @@ export default function ClientLabPortal() {
                           </div>
 
                           <div className="bg-slate-950 border border-slate-700/80 rounded-xl p-4 space-y-2">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-bold text-blue-300">
                                 Biochemist (Optional)
                               </span>
-                              {labProfile.biochemist_signature_url && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLabProfile({ ...labProfile, biochemist_signature_url: '' })
-                                  }
-                                  className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
-                                >
-                                  Delete Signature
-                                </button>
-                              )}
+                              <div className="flex items-center gap-1.5">
+                                {labProfile.biochemist_signature_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        biochemist_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-red-950 border border-red-500/70 text-[11px] font-bold text-red-200"
+                                  >
+                                    Delete Sig
+                                  </button>
+                                )}
+                                {(labProfile.biochemist_name ||
+                                  labProfile.biochemist_signature_url) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLabProfile({
+                                        ...labProfile,
+                                        biochemist_name: '',
+                                        biochemist_signature_url: '',
+                                      })
+                                    }
+                                    className="px-2.5 py-0.5 rounded bg-rose-950 border border-rose-500/80 text-[11px] font-bold text-rose-200 hover:bg-rose-900"
+                                  >
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <input
                               type="text"

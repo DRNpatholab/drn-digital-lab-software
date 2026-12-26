@@ -10,9 +10,6 @@ import {
   PatientLabRecord,
 } from '@/lib/labPrintHelpers';
 
-const DEFAULT_TECH_NAME = 'RAJENDRA.D (DMLT)';
-const DEFAULT_PATHOLOGIST_NAME = 'DR. NETHRAVATHI MBBS.MD (PATHOLOGY)';
-
 function getSupabase() {
   return createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || 'https://placeholder.supabase.co',
@@ -20,7 +17,14 @@ function getSupabase() {
   );
 }
 
-function readCachedLabBranding(labId?: string): Partial<LabBrandingConfig> {
+function pickFirstString(...vals: unknown[]): string {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+function readCachedLabBranding(labId?: string): Record<string, any> {
   if (typeof window === 'undefined') return {};
   try {
     const activeRaw = localStorage.getItem('drn_active_lab');
@@ -44,6 +48,66 @@ function readCachedLabBranding(labId?: string): Partial<LabBrandingConfig> {
   return {};
 }
 
+function normalizeBranding(raw: Record<string, any>, payloadObj?: any): LabBrandingConfig {
+  const embeddedLab =
+    payloadObj?.lab || payloadObj?.lab_branding || payloadObj?.branding || {};
+  const src = { ...embeddedLab, ...raw };
+
+  const labName = pickFirstString(
+    src.lab_name,
+    src.name,
+    src.print_lab_name,
+    'DIAGNOSTIC LABORATORY'
+  );
+  const printLabName = pickFirstString(src.print_lab_name, src.lab_name, labName);
+
+  return {
+    lab_name: labName,
+    print_lab_name: printLabName,
+    lab_name_font: pickFirstString(src.lab_name_font, src.font_family),
+    lab_name_color: pickFirstString(src.lab_name_color, src.brand_color, '#1e3a8a'),
+    address: pickFirstString(src.address, src.lab_address, src.location),
+    phone: pickFirstString(src.phone, src.mobile, src.contact_phone),
+    email: pickFirstString(src.email, src.lab_email),
+    logo_url: pickFirstString(src.logo_url, src.lab_logo_url, src.logo),
+    iso_logo_url: pickFirstString(src.iso_logo_url, src.certificate_logo_url),
+    timings_mon_sat: pickFirstString(src.timings_mon_sat, src.mon_sat_timings),
+    timings_sunday: pickFirstString(src.timings_sunday, src.sunday_timings),
+    tech_name: pickFirstString(
+      src.tech_name,
+      src.technician_name,
+      src.lab_tech_name,
+      'AUTHORIZED SIGNATORY'
+    ),
+    tech_signature_url: pickFirstString(
+      src.tech_signature_url,
+      src.tech_signature,
+      src.technician_signature_url
+    ),
+    pathologist_name: pickFirstString(
+      src.pathologist_name,
+      src.doctor_name,
+      src.consultant_name,
+      'AUTHORIZED SIGNATORY'
+    ),
+    pathologist_signature_url: pickFirstString(
+      src.pathologist_signature_url,
+      src.pathologist_signature,
+      src.doctor_signature_url
+    ),
+    microbiologist_name: pickFirstString(src.microbiologist_name),
+    microbiologist_signature_url: pickFirstString(
+      src.microbiologist_signature_url,
+      src.microbiologist_signature
+    ),
+    biochemist_name: pickFirstString(src.biochemist_name),
+    biochemist_signature_url: pickFirstString(
+      src.biochemist_signature_url,
+      src.biochemist_signature
+    ),
+  };
+}
+
 function PublicReportContent() {
   const params = useParams<{ token: string }>();
   const token = String(params?.token || '').trim();
@@ -52,11 +116,11 @@ function PublicReportContent() {
   const [error, setError] = useState('');
   const [patient, setPatient] = useState<PatientLabRecord | null>(null);
   const [labProfile, setLabProfile] = useState<LabBrandingConfig>({
-    lab_name: 'DRN DIAGNOSTIC LABORATORY',
-    print_lab_name: 'DRN DIAGNOSTIC LABORATORY',
+    lab_name: 'DIAGNOSTIC LABORATORY',
+    print_lab_name: 'DIAGNOSTIC LABORATORY',
     address: '',
-    tech_name: DEFAULT_TECH_NAME,
-    pathologist_name: DEFAULT_PATHOLOGIST_NAME,
+    tech_name: 'AUTHORIZED SIGNATORY',
+    pathologist_name: 'AUTHORIZED SIGNATORY',
   });
 
   useEffect(() => {
@@ -88,30 +152,19 @@ function PublicReportContent() {
         let merged: Record<string, any> = { ...cachedLab };
 
         if (row.lab_id) {
-          const { data: labRow } = await supabase
-            .from('labs')
-            .select('*')
-            .eq('id', row.lab_id)
-            .maybeSingle();
-          const { data: profRow } = await supabase
-            .from('lab_profiles')
-            .select('*')
-            .eq('id', row.lab_id)
-            .maybeSingle();
-          merged = { ...merged, ...(profRow || {}), ...(labRow || {}) };
+          const [labRes, profRes] = await Promise.all([
+            supabase.from('labs').select('*').eq('id', row.lab_id).maybeSingle(),
+            supabase.from('lab_profiles').select('*').eq('id', row.lab_id).maybeSingle(),
+          ]);
+
+          merged = {
+            ...merged,
+            ...(profRes?.data || {}),
+            ...(labRes?.data || {}),
+          };
         }
 
-        setLabProfile((prev) => ({
-          ...prev,
-          ...merged,
-          lab_name: merged.lab_name || prev.lab_name,
-          print_lab_name: merged.print_lab_name || merged.lab_name || prev.print_lab_name,
-          address: merged.address ?? prev.address,
-          logo_url: merged.logo_url || prev.logo_url,
-          tech_name: String(merged.tech_name || '').trim() || DEFAULT_TECH_NAME,
-          pathologist_name:
-            String(merged.pathologist_name || '').trim() || DEFAULT_PATHOLOGIST_NAME,
-        }));
+        setLabProfile(normalizeBranding(merged, payloadObj));
       } catch {
         setError('Unable to load report right now.');
       } finally {
