@@ -1,3 +1,4 @@
+
 import { supabase } from "@/lib/supabase";
 
 export interface DeviceSessionEntry {
@@ -66,7 +67,7 @@ function safeWriteLocalStorage(key: string, value: string): void {
 }
 
 function normalizeOtpKey(accountKey: string): string {
-  return `drn_otp_${String(accountKey || "").trim().toLowerCase()}`;
+  return `drn_otp_context_${String(accountKey || "").trim().toLowerCase()}`;
 }
 
 export function getCurrentMonthStr(): string {
@@ -340,13 +341,18 @@ export function maskContactTarget(
   return `${shown}***@${domainPart}`;
 }
 
+/**
+ * Sends an OTP using the server-generated OTP endpoint.
+ * The OTP itself is never returned to or stored in the browser.
+ */
 export async function dispatchAccountOtp(params: {
   accountKey: string;
   channel: "mobile" | "email";
   destination: string;
   purpose: string;
 }): Promise<{ code: string; infoText: string }> {
-  const cleanDest = (params.destination || "").trim();
+  const cleanDest = (params.destination || "").trim().toLowerCase();
+
   if (!cleanDest) {
     throw new Error(
       `No registered ${
@@ -357,90 +363,110 @@ export async function dispatchAccountOtp(params: {
 
   if (params.channel === "mobile") {
     throw new Error(
-      "SMS OTP is not enabled yet. Please select Gmail OTP."
+      "SMS OTP is not enabled. Please select Gmail OTP."
     );
   }
 
-  if (!cleanDest.includes("@")) {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanDest)) {
     throw new Error("Please enter a valid Gmail/email address.");
   }
 
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const cleanPurpose = String(params.purpose || "").trim().toUpperCase();
+
+  if (!cleanPurpose) {
+    throw new Error("OTP purpose is missing.");
+  }
 
   const res = await fetch("/api/send-otp", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       email: cleanDest,
-      otp: code,
+      purpose: cleanPurpose,
     }),
   });
 
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok || data?.success !== true) {
     throw new Error(
-      data?.error || "Failed to send OTP email. Check Gmail App Password settings."
+      data?.error ||
+        "Failed to send OTP email. Please try again."
     );
   }
 
+  // Store only the email and purpose needed for the later server check.
+  // Never store the OTP code in browser storage.
   if (typeof window !== "undefined") {
     try {
       sessionStorage.setItem(
         normalizeOtpKey(params.accountKey),
         JSON.stringify({
-          code,
-          expiresAt: Date.now() + 10 * 60 * 1000,
-          destination: cleanDest,
-          channel: params.channel,
+          email: cleanDest,
+          purpose: cleanPurpose,
         })
       );
     } catch {
-      // Ignore sessionStorage error
+      throw new Error("Could not prepare OTP verification. Please try again.");
     }
   }
 
-  try {
-    await supabase.from("otp_verifications").insert([
-      {
-        account_key: params.accountKey,
-        channel: params.channel,
-        destination: cleanDest,
-        otp_code: code,
-        purpose: params.purpose,
-        created_at: new Date().toISOString(),
-      },
-    ]);
-  } catch {
-    // Optional audit table
-  }
+  const masked = maskContactTarget("email", cleanDest);
 
-  const masked = maskContactTarget(params.channel, cleanDest);
   return {
-    code,
+    code: "",
     infoText: `6-digit OTP sent to registered Email ${masked}.`,
   };
 }
 
-export function verifyAccountOtp(
+/**
+ * Verifies the OTP through the server endpoint.
+ * This function is asynchronous. Callers must use await.
+ */
+export async function verifyAccountOtp(
   accountKey: string,
   enteredCode: string
-): boolean {
+): Promise<boolean> {
   if (typeof window === "undefined") return false;
+
+  const cleanCode = String(enteredCode || "").trim();
+
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return false;
+  }
+
   const storageKey = normalizeOtpKey(accountKey);
+
   try {
     const raw = sessionStorage.getItem(storageKey);
     if (!raw) return false;
-    const parsed = JSON.parse(raw);
-    if (Date.now() > Number(parsed.expiresAt || 0)) {
+
+    const context = JSON.parse(raw);
+
+    if (!context?.email || !context?.purpose) {
       sessionStorage.removeItem(storageKey);
       return false;
     }
-    const isMatch =
-      String(parsed.code || "").trim() === String(enteredCode || "").trim();
-    if (isMatch) {
-      sessionStorage.removeItem(storageKey);
+
+    const res = await fetch("/api/auth/verify-otp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: context.email,
+        purpose: context.purpose,
+        code: cleanCode,
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+
+    if (!res.ok || data?.success !== true) {
+      return false;
     }
-    return isMatch;
+
+    // Remove local context after successful server verification.
+    sessionStorage.removeItem(storageKey);
+    return true;
   } catch {
     return false;
   }

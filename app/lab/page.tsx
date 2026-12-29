@@ -1689,14 +1689,25 @@ export default function ClientLabPortal() {
     });
 
     const totalPatients = filtered.length;
-    const revenueCollected = filtered.reduce((s, p) => s + Number(p.paid_amount || 0), 0);
-    const pendingDue = filtered.reduce((s, p) => s + Number(p.balance_due || 0), 0);
     const reportsReady = filtered.filter(
       (p) => p.results_entered || p.sample_status === 'Report Ready'
     ).length;
+    const pendingReports = Math.max(0, totalPatients - reportsReady);
+    const testsPerformed = filtered.reduce(
+      (sum, p) => sum + (Array.isArray(p.tests) ? p.tests.length : 0),
+      0
+    );
+    const recentPatients = filtered
+      .slice()
+      .sort((a, b) =>
+        String(b.created_at || b.visit_date || '').localeCompare(
+          String(a.created_at || a.visit_date || '')
+        )
+      )
+      .slice(0, 6);
 
-    const last7Days: Array<{ label: string; iso: string; count: number; income: number }> = [];
-    const last12Months: Array<{ label: string; count: number; income: number }> = [];
+    const last7Days: Array<{ label: string; iso: string; count: number }> = [];
+    const last12Months: Array<{ label: string; count: number }> = [];
     if (todayDate) {
       for (let i = 6; i >= 0; i--) {
         const dt = new Date(todayDate.getTime() - i * 86400000);
@@ -1704,8 +1715,7 @@ export default function ClientLabPortal() {
         const dayLabel = dt.toLocaleDateString('en-US', { weekday: 'short' });
         const dayPatients = active.filter((p) => p.visit_date === iso);
         const count = dayPatients.length;
-        const income = dayPatients.reduce((s, p) => s + Number(p.paid_amount || 0), 0);
-        last7Days.push({ label: dayLabel, iso, count, income });
+        last7Days.push({ label: dayLabel, iso, count });
       }
       for (let i = 11; i >= 0; i--) {
         const dt = new Date(todayDate.getFullYear(), todayDate.getMonth() - i, 1);
@@ -1714,12 +1724,10 @@ export default function ClientLabPortal() {
         last12Months.push({
           label: dt.toLocaleDateString('en-US', { month: 'short' }),
           count: mP.length,
-          income: mP.reduce((s, p) => s + Number(p.paid_amount || 0), 0),
         });
       }
     }
     const maxCount = Math.max(1, ...last7Days.map((d) => d.count));
-    const maxIncome = Math.max(1, ...last7Days.map((d) => d.income));
     const maxMonthCount = Math.max(1, ...last12Months.map((d) => d.count));
 
     const deptMap: Record<
@@ -1738,22 +1746,19 @@ export default function ClientLabPortal() {
     });
     const departments = Object.values(deptMap).sort((a, b) => b.tests - a.tests);
 
-    const totalB2BReceivable = b2bPartners.reduce((s, b) => s + Number(b.balance_due || 0), 0);
-
     return {
       totalPatients,
-      revenueCollected,
-      pendingDue,
       reportsReady,
+      pendingReports,
+      testsPerformed,
+      recentPatients,
       last7Days,
       last12Months,
       maxCount,
-      maxIncome,
       maxMonthCount,
       departments,
-      totalB2BReceivable,
     };
-  }, [patients, dashRange, todayStr, b2bPartners]);
+  }, [patients, dashRange, todayStr]);
 
   const ownerSummary = useMemo(() => {
     const active = patients.filter((p) => !p.is_cancelled);
@@ -3468,241 +3473,149 @@ export default function ClientLabPortal() {
             ) : (
               <>
                 {activeTab === 'dashboard' && (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        {(
-                          [
-                            ['today', 'Today'],
-                            ['7d', '7 days'],
-                            ['30d', '30 days'],
-                            ['all', 'All Time'],
-                          ] as const
-                        ).map(([id, label]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() => setDashRange(id)}
-                            style={
-                              dashRange === id
-                                ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
-                                : BLUE_BLACK_RADIANT_STYLE
-                            }
-                            className="px-3 py-1 rounded-lg text-xs font-bold text-white"
-                          >
-                            {label}
-                          </button>
-                        ))}
+                  <div className="space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-cyan-300">Laboratory overview</p>
+                        <h2 className="text-xl md:text-2xl font-black text-white mt-1">Dashboard Overview</h2>
+                        <p className="text-xs text-slate-400 mt-1">Live operational snapshot · {todayStr || 'Today'}</p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('enrollment')}
-                        style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
-                        className="px-4 py-1.5 rounded-lg text-xs font-extrabold text-white"
-                      >
-                        + New Patient Enrollment
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
-                        <div className="text-xs text-slate-400">Total Patients</div>
-                        <div className="text-2xl font-extrabold text-white mt-1">
-                          {dashboardStats.totalPatients}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 p-1">
+                          {(
+                            [
+                              ['today', 'Today'],
+                              ['7d', '7 days'],
+                              ['30d', '30 days'],
+                              ['all', 'All Time'],
+                            ] as const
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => setDashRange(id)}
+                              style={dashRange === id ? BLUE_BLACK_RADIANT_ACTIVE_STYLE : undefined}
+                              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${dashRange === id ? 'text-white' : 'text-slate-400 hover:text-white'}`}
+                            >
+                              {label}
+                            </button>
+                          ))}
                         </div>
-                        <div className="text-[11px] text-blue-300 mt-0.5">In selected period</div>
-                      </div>
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
-                        <div className="text-xs text-slate-400">Pending Due</div>
-                        <div className="text-2xl font-extrabold text-amber-300 mt-1">
-                          ₹{dashboardStats.pendingDue.toLocaleString('en-IN')}
-                        </div>
-                        <div className="text-[11px] text-amber-400/80 mt-0.5">Unpaid / credit</div>
-                      </div>
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
-                        <div className="text-xs text-slate-400">Reports Ready</div>
-                        <div className="text-2xl font-extrabold text-cyan-300 mt-1">
-                          {dashboardStats.reportsReady} / {dashboardStats.totalPatients}
-                        </div>
-                        <div className="text-[11px] text-slate-400 mt-0.5">Results completed</div>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                      <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4">
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          <div>
-                            <h2 className="text-sm font-bold text-white">Daily Patient Volume</h2>
-                            <p className="text-xs text-slate-400">Last 7 days enrolled patients</p>
-                            <div className="flex items-end justify-between gap-2 h-40 pt-4">
-                              {dashboardStats.last7Days.map((day) => {
-                                const pct = Math.max(
-                                  8,
-                                  Math.round((day.count / dashboardStats.maxCount) * 100)
-                                );
-                                return (
-                                  <div
-                                    key={day.iso}
-                                    className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end"
-                                  >
-                                    <span className="text-[11px] font-bold text-slate-200">
-                                      {day.count}
-                                    </span>
-                                    <div
-                                      className="w-full max-w-[38px] rounded-t-lg bg-gradient-to-t from-blue-700 to-sky-400 transition-all"
-                                      style={{ height: `${day.count === 0 ? 4 : pct}%` }}
-                                      title={`${day.iso}: ${day.count} patients`}
-                                    />
-                                    <span className="text-[11px] text-slate-400">{day.label}</span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-
-                          <div>
-                            <h2 className="text-sm font-bold text-white">Monthly Patient Trend</h2>
-                            <p className="text-xs text-slate-400">Last 12 months enrolled patients</p>
-                            <div className="flex items-end justify-between gap-1 h-40 pt-4 overflow-x-auto">
-                              {dashboardStats.last12Months.map((m) => {
-                                const pct = Math.max(
-                                  8,
-                                  Math.round((m.count / dashboardStats.maxMonthCount) * 100)
-                                );
-                                return (
-                                  <div
-                                    key={m.label}
-                                    className="min-w-[28px] flex-1 flex flex-col items-center gap-1 h-full justify-end"
-                                  >
-                                    <span className="text-[10px] font-bold text-emerald-300">
-                                      {m.count}
-                                    </span>
-                                    <div
-                                      className="w-full max-w-[26px] rounded-t-lg bg-gradient-to-t from-emerald-700 to-emerald-400 transition-all"
-                                      style={{ height: `${m.count === 0 ? 4 : pct}%` }}
-                                      title={`${m.label}: ${m.count} patients`}
-                                    />
-                                    <span className="text-[10px] text-slate-400">{m.label}</span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 flex flex-col justify-between space-y-3">
-                        <div className="space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h2 className="text-sm font-bold text-white">
-                              {planTier === 'pro' ? 'Pro Lab Status' : 'Simple Lab Quota'}
-                            </h2>
-                            <span className="text-[11px] font-semibold text-emerald-300">
-                              Active
-                            </span>
-                          </div>
-
-                          {planTier === 'pro' ? (
-                            <div className="space-y-2 text-xs">
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">Patient Entries</span>
-                                <span className="font-bold text-emerald-300">Unlimited</span>
-                              </div>
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">B2B Partners</span>
-                                <span className="font-bold text-white">{b2bPartners.length}</span>
-                              </div>
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">B2B Receivable</span>
-                                <span className="font-bold text-amber-300">
-                                  ₹{dashboardStats.totalB2BReceivable.toLocaleString('en-IN')}
-                                </span>
-                              </div>
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">Subscription Left</span>
-                                <span className="font-bold text-blue-300">
-                                  {remainingDays} days
-                                </span>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="space-y-2 text-xs">
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">Monthly Used</span>
-                                <span className="font-bold text-white">
-                                  {monthlyPatientsCount} / {baseMonthlyAllowance}
-                                </span>
-                              </div>
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">Extra Credits</span>
-                                <span className="font-bold text-amber-300">
-                                  {remainingExtraCredits}
-                                </span>
-                              </div>
-                              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between">
-                                <span className="text-slate-400">Subscription Left</span>
-                                <span className="font-bold text-blue-300">
-                                  {remainingDays} days
-                                </span>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
                         <button
                           type="button"
-                          onClick={() => setActiveTab('subscription')}
-                          style={BLUE_BLACK_RADIANT_STYLE}
-                          className="w-full py-2 rounded-lg text-xs font-bold text-white"
+                          onClick={() => setActiveTab('enrollment')}
+                          style={GREEN_BLACK_RADIANT_ACTIVE_STYLE}
+                          className="px-4 py-2 rounded-xl text-xs font-extrabold text-white"
                         >
-                          Manage Plan &amp; Credits
+                          + New Patient
                         </button>
                       </div>
                     </div>
 
-                    <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
-                      <div>
-                        <h2 className="text-sm font-bold text-white">Department Breakdown</h2>
-                        <p className="text-xs text-slate-400">
-                          Tests count and report dispatch status by department
-                        </p>
+                    <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+                      <div className="rounded-2xl border border-blue-500/40 bg-gradient-to-br from-slate-900 to-blue-950/60 p-4 shadow-lg">
+                        <div className="flex items-center justify-between gap-2"><span className="text-xs text-slate-300">Total Patients</span><span className="text-lg">👥</span></div>
+                        <div className="text-2xl md:text-3xl font-black text-white mt-2">{dashboardStats.totalPatients}</div>
+                        <div className="text-[11px] text-blue-300 mt-1">In selected period</div>
+                      </div>
+                      <div className="rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-slate-900 to-emerald-950/50 p-4 shadow-lg">
+                        <div className="flex items-center justify-between gap-2"><span className="text-xs text-slate-300">Reports Ready</span><span className="text-lg">📄</span></div>
+                        <div className="text-2xl md:text-3xl font-black text-emerald-300 mt-2">{dashboardStats.reportsReady}<span className="text-base text-slate-400"> / {dashboardStats.totalPatients}</span></div>
+                        <div className="text-[11px] text-emerald-300/80 mt-1">Completed results</div>
+                      </div>
+                      <div className="rounded-2xl border border-amber-500/40 bg-gradient-to-br from-slate-900 to-amber-950/40 p-4 shadow-lg">
+                        <div className="flex items-center justify-between gap-2"><span className="text-xs text-slate-300">Pending Reports</span><span className="text-lg">⏳</span></div>
+                        <div className="text-2xl md:text-3xl font-black text-amber-300 mt-2">{dashboardStats.pendingReports}</div>
+                        <div className="text-[11px] text-amber-300/80 mt-1">Awaiting completion</div>
+                      </div>
+                      <div className="rounded-2xl border border-violet-500/40 bg-gradient-to-br from-slate-900 to-violet-950/50 p-4 shadow-lg">
+                        <div className="flex items-center justify-between gap-2"><span className="text-xs text-slate-300">Tests Performed</span><span className="text-lg">⚗️</span></div>
+                        <div className="text-2xl md:text-3xl font-black text-violet-300 mt-2">{dashboardStats.testsPerformed}</div>
+                        <div className="text-[11px] text-violet-300/80 mt-1">Total test entries</div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+                      <div className="xl:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/90 p-4 md:p-5 space-y-5">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                          <div>
+                            <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-bold text-white">Daily Patient Volume</h3><span className="text-[10px] text-slate-500">Last 7 days</span></div>
+                            <div className="flex items-end justify-between gap-2 h-40 pt-4 border-b border-slate-800 mt-2">
+                              {dashboardStats.last7Days.map((day) => {
+                                const pct = Math.max(8, Math.round((day.count / dashboardStats.maxCount) * 100));
+                                return <div key={day.iso} className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end min-w-0"><span className="text-[10px] font-bold text-slate-200">{day.count}</span><div className="w-full max-w-[38px] rounded-t-lg bg-gradient-to-t from-blue-700 to-cyan-300" style={{ height: `${day.count === 0 ? 4 : pct}%` }} title={`${day.iso}: ${day.count} patients`} /><span className="text-[10px] text-slate-400">{day.label}</span></div>;
+                              })}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-bold text-white">Monthly Patient Trend</h3><span className="text-[10px] text-slate-500">12 months</span></div>
+                            <div className="flex items-end justify-between gap-1 h-40 pt-4 border-b border-slate-800 mt-2 overflow-x-auto">
+                              {dashboardStats.last12Months.map((m, i) => {
+                                const pct = Math.max(8, Math.round((m.count / dashboardStats.maxMonthCount) * 100));
+                                return <div key={`${m.label}-${i}`} className="min-w-[22px] flex-1 flex flex-col items-center gap-1 h-full justify-end"><span className="text-[9px] font-bold text-emerald-300">{m.count}</span><div className="w-full max-w-[24px] rounded-t-md bg-gradient-to-t from-emerald-800 to-emerald-400" style={{ height: `${m.count === 0 ? 4 : pct}%` }} title={`${m.label}: ${m.count} patients`} /><span className="text-[9px] text-slate-400">{m.label}</span></div>;
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="border-t border-slate-800 pt-4">
+                          <div className="flex items-center justify-between gap-2 mb-3"><h3 className="text-sm font-bold text-white">Department Breakdown</h3><span className="text-[10px] text-slate-500">Tests in selected period</span></div>
+                          {dashboardStats.departments.length === 0 ? <p className="text-xs text-slate-400">No tests billed in this period yet.</p> : (
+                            <div className="space-y-3">
+                              {dashboardStats.departments.slice(0, 6).map((d, i) => {
+                                const total = Math.max(1, dashboardStats.departments.reduce((sum, item) => sum + item.tests, 0));
+                                const pct = Math.round((d.tests / total) * 100);
+                                const barColors = ['from-cyan-500 to-blue-500', 'from-emerald-500 to-teal-400', 'from-violet-500 to-fuchsia-400', 'from-amber-500 to-orange-400', 'from-pink-500 to-rose-400', 'from-sky-500 to-indigo-400'];
+                                return <div key={d.dept} className="space-y-1"><div className="flex justify-between gap-3 text-[11px]"><span className="text-slate-300">{d.dept}</span><span className="text-slate-400">{d.tests} tests · {d.dispatched} ready · {d.pending} pending</span></div><div className="h-2 rounded-full bg-slate-800 overflow-hidden"><div className={`h-full rounded-full bg-gradient-to-r ${barColors[i % barColors.length]}`} style={{ width: `${pct}%` }} /></div></div>;
+                              })}
+                            </div>
+                          )}
+                        </div>
                       </div>
 
-                      {dashboardStats.departments.length === 0 ? (
-                        <p className="text-xs text-slate-400">
-                          No tests billed in this period yet. Enroll a patient to see live statistics.
-                        </p>
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 md:p-5 flex flex-col gap-4">
+                        <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-bold text-white">{planTier === 'pro' ? 'Pro Lab Status' : 'Simple Lab Quota'}</h3><span className={`text-[10px] font-bold px-2 py-1 rounded-full ${isSubscriptionExpired ? 'bg-red-950 text-red-300' : 'bg-emerald-950 text-emerald-300'}`}>{isSubscriptionExpired ? 'Inactive' : 'Active'}</span></div>
+                        {planTier === 'pro' ? <div className="space-y-2 text-xs"><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Patient Entries</span><span className="font-bold text-emerald-300">Unlimited</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">B2B Partners</span><span className="font-bold text-white">{b2bPartners.length}</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Subscription Left</span><span className="font-bold text-cyan-300">{remainingDays} days</span></div></div> : <div className="space-y-2 text-xs"><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Monthly Used</span><span className="font-bold text-white">{monthlyPatientsCount} / {baseMonthlyAllowance}</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Extra Credits</span><span className="font-bold text-amber-300">{remainingExtraCredits}</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Subscription Left</span><span className="font-bold text-cyan-300">{remainingDays} days</span></div></div>}
+                        <button type="button" onClick={() => setActiveTab('subscription')} style={BLUE_BLACK_RADIANT_STYLE} className="w-full py-2.5 rounded-xl text-xs font-bold text-white mt-auto">Manage Plan &amp; Credits</button>
+                        <div className="border-t border-slate-800 pt-4"><h3 className="text-sm font-bold text-white mb-3">Quick Actions</h3><div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => setActiveTab('enrollment')} style={GREEN_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">＋<span className="block mt-1">New Patient</span></button><button type="button" onClick={() => setActiveTab('today')} style={BLUE_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">▤<span className="block mt-1">Today Summary</span></button><button type="button" onClick={() => setShowBillCalcModal(true)} style={SKY_RED_GRADIENT_BTN_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">₹<span className="block mt-1">Bill Calculate</span></button><button type="button" onClick={() => { if (machineInterfacingUnlocked && !isSubscriptionExpired) setShowMachineModal(true); else openUpgradeModal('pro'); }} style={ORANGE_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">⚙<span className="block mt-1">Machine Interface</span></button></div></div>
+                        <div className="border-t border-slate-800 pt-3 flex items-center justify-between"><span className="text-[11px] text-slate-400">Connected Devices</span><button type="button" onClick={() => setShowDevicesModal(true)} className="text-[11px] font-bold text-cyan-300 hover:text-white">{connectedDevices.length} · Manage</button></div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 md:p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                        <div>
+                          <h3 className="text-sm font-bold text-white">Recent Patients</h3>
+                          <p className="text-[11px] text-slate-400 mt-0.5">Latest patient registrations · {dashRange === 'all' ? 'All time' : `Selected ${dashRange === 'today' ? 'day' : dashRange}`}</p>
+                        </div>
+                        <button type="button" onClick={() => setActiveTab('history')} className="text-[11px] font-bold text-cyan-300 hover:text-white">View Patient Summary →</button>
+                      </div>
+                      {dashboardStats.recentPatients.length === 0 ? (
+                        <p className="text-xs text-slate-400 py-5 text-center">No patient records available in this period.</p>
                       ) : (
                         <div className="overflow-x-auto">
-                          <table className="w-full text-left text-xs border-collapse">
+                          <table className="w-full min-w-[760px] text-left text-xs">
                             <thead>
-                              <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
-                                <th className="py-2 px-3">Department</th>
-                                <th className="py-2 px-3">Tests Count</th>
-                                <th className="py-2 px-3 text-right">Report Dispatched</th>
+                              <tr className="text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                                <th className="py-3 px-2">Lab No.</th>
+                                <th className="py-3 px-2">Patient</th>
+                                <th className="py-3 px-2">Age / Gender</th>
+                                <th className="py-3 px-2">Test / Panel</th>
+                                <th className="py-3 px-2">Referred By</th>
+                                <th className="py-3 px-2 text-right">Report Status</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/70">
-                              {dashboardStats.departments.map((d) => {
-                                const allDone = d.pending === 0 && d.tests > 0;
+                              {dashboardStats.recentPatients.map((p) => {
+                                const ready = Boolean(p.results_entered || p.sample_status === 'Report Ready');
                                 return (
-                                  <tr key={d.dept} className="hover:bg-slate-800/40">
-                                    <td className="py-2.5 px-3 font-medium text-slate-200">
-                                      {d.dept}
-                                    </td>
-                                    <td className="py-2.5 px-3 text-slate-300">{d.tests}</td>
-                                    <td className="py-2.5 px-3 text-right">
-                                      <span
-                                        className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                                          allDone
-                                            ? 'bg-emerald-950/90 border-emerald-500/70 text-emerald-300'
-                                            : 'bg-amber-950/90 border-amber-500/70 text-amber-200'
-                                        }`}
-                                      >
-                                        {allDone
-                                          ? `Dispatched (${d.dispatched}/${d.tests})`
-                                          : `Pending (${d.dispatched}/${d.tests})`}
-                                      </span>
+                                  <tr key={p.id} className="hover:bg-slate-800/40">
+                                    <td className="py-3 px-2 font-bold text-cyan-300 whitespace-nowrap">{p.reg_no}</td>
+                                    <td className="py-3 px-2 font-semibold text-white">{p.patient_name}</td>
+                                    <td className="py-3 px-2 text-slate-300 whitespace-nowrap">{p.age}{p.age_unit ? ` ${p.age_unit}` : 'Y'} / {p.gender || '—'}</td>
+                                    <td className="py-3 px-2 text-slate-300">{(p.tests || []).slice(0, 2).map((t) => t.name).join(', ') || '—'}{(p.tests || []).length > 2 ? ` +${p.tests.length - 2} more` : ''}</td>
+                                    <td className="py-3 px-2 text-slate-400">{p.referring_doctor || 'Self'}</td>
+                                    <td className="py-3 px-2 text-right">
+                                      <span className={`inline-block px-2 py-1 rounded-full text-[10px] font-bold ${ready ? 'bg-emerald-950 text-emerald-300' : 'bg-amber-950 text-amber-300'}`}>{ready ? 'Report Ready' : 'Pending'}</span>
                                     </td>
                                   </tr>
                                 );
