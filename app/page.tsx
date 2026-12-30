@@ -391,7 +391,7 @@ export default function HomePage() {
               href={whatsappLink("Hello, I would like to request a free demo of DRN Digital Lab Software.")}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-2 rounded-xl border border-cyan-200/45 bg-gradient-to-r from-[#087BFF] to-[#00BFEA] px-4 py-2.5 text-sm font-extrabold text-white shadow-[0_0_20px_rgba(0,174,255,0.38)] transition hover:-translate-y-0.5 hover:shadow-[0_0_28px_rgba(0,210,255,0.62)]"
+              className="inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold text-white transition border border-rose-300/60 bg-gradient-to-r from-[#090608] via-[#450b18] to-[#991b3a] shadow-[0_0_20px_rgba(136,19,55,0.42)] hover:-translate-y-0.5 hover:from-[#16070b] hover:to-[#be123c] hover:shadow-[0_0_28px_rgba(190,18,60,0.58)]"
             >
               <MessageCircle size={17} />
               Request Demo
@@ -428,7 +428,7 @@ export default function HomePage() {
                 href={whatsappLink("Hello, I would like to request a free demo of DRN Digital Lab Software.")}
                 target="_blank"
                 rel="noreferrer"
-                className="mt-2 inline-flex items-center justify-center gap-2 rounded-xl border border-cyan-200/45 bg-gradient-to-r from-[#087BFF] to-[#00BFEA] px-4 py-3 text-sm font-extrabold text-white shadow-[0_0_18px_rgba(0,174,255,0.38)]"
+                className="mt-2 inline-flex items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-extrabold text-white border border-rose-300/60 bg-gradient-to-r from-[#090608] via-[#450b18] to-[#991b3a] shadow-[0_0_20px_rgba(136,19,55,0.42)] transition hover:-translate-y-0.5 hover:from-[#16070b] hover:to-[#be123c] hover:shadow-[0_0_28px_rgba(190,18,60,0.58)]"
               >
                 <MessageCircle size={17} /> Request Demo
               </a>
@@ -475,7 +475,7 @@ export default function HomePage() {
                 href={whatsappLink("Hello, I would like to book a free DRN Digital Lab Software demo.")}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center justify-center gap-2 rounded-xl border border-cyan-200/50 bg-gradient-to-r from-[#087BFF] via-[#087BFF] to-[#08C7E8] px-6 py-3.5 text-sm font-extrabold text-white shadow-[0_8px_24px_rgba(0,145,255,0.28)] transition duration-300 hover:-translate-y-0.5 hover:shadow-[0_12px_32px_rgba(0,195,255,0.42)]"
+                className="inline-flex items-center justify-center gap-2 rounded-xl px-6 py-3.5 text-sm font-extrabold text-white transition duration-300 border border-rose-300/60 bg-gradient-to-r from-[#090608] via-[#450b18] to-[#991b3a] shadow-[0_0_20px_rgba(136,19,55,0.42)] hover:-translate-y-0.5 hover:from-[#16070b] hover:to-[#be123c] hover:shadow-[0_0_28px_rgba(190,18,60,0.58)]"
               >
                 Book a Free Demo <ArrowRight size={17} />
               </a>
@@ -587,13 +587,13 @@ export default function HomePage() {
             </div>
             <h3 className="mt-6 text-2xl font-bold">Analyzer Interface</h3>
             <p className="mt-2 text-sm text-slate-300">Optional add-on module</p>
-            <p className="mt-6 text-4xl font-bold text-cyan-300">₹2,499</p>
+            <p className="mt-6 text-4xl font-bold text-cyan-300">₹1,999</p>
             <p className="mt-1 text-xs text-slate-300">As listed for the optional add-on; confirm compatibility and final terms before purchase.</p>
             <a
               href={whatsappLink("Hello, I would like details about the DRN Digital Lab Analyzer Interface add-on and instrument compatibility.")}
               target="_blank"
               rel="noreferrer"
-              className="mt-7 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#087BFF] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#1592FF]"
+              className="mt-7 w-full inline-flex items-center justify-center gap-2 rounded-lg px-5 py-3 text-sm font-bold text-white transition border border-rose-300/60 bg-gradient-to-r from-[#090608] via-[#450b18] to-[#991b3a] shadow-[0_0_20px_rgba(136,19,55,0.42)] hover:-translate-y-0.5 hover:from-[#16070b] hover:to-[#be123c] hover:shadow-[0_0_28px_rgba(190,18,60,0.58)]"
             >
               Ask About Analyzer Integration <ArrowRight size={17} />
             </a>
@@ -635,7 +635,7 @@ export default function HomePage() {
                 href={whatsappLink("Hello, please share the pricing and details for the DRN Digital Lab Simple Lab plan.")}
                 target="_blank"
                 rel="noreferrer"
-                className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-cyan-300/45 bg-[#102B50] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#087BFF]"
+                className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-lg px-5 py-3 text-sm font-bold text-white transition border border-rose-300/60 bg-gradient-to-r from-[#090608] via-[#450b18] to-[#991b3a] shadow-[0_0_20px_rgba(136,19,55,0.42)] hover:-translate-y-0.5 hover:from-[#16070b] hover:to-[#be123c] hover:shadow-[0_0_28px_rgba(190,18,60,0.58)]"
               >
                 Request Simple Lab Quote <ArrowRight size={17} />
               </a>
@@ -667,7 +667,7 @@ export default function HomePage() {
                 href={whatsappLink("Hello, I would like a quote and demo for the DRN Digital Lab Pro Lab plan.")}
                 target="_blank"
                 rel="noreferrer"
-                className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#087BFF] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#1592FF]"
+                className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-lg px-5 py-3 text-sm font-bold text-white transition border border-rose-300/60 bg-gradient-to-r from-[#090608] via-[#450b18] to-[#991b3a] shadow-[0_0_20px_rgba(136,19,55,0.42)] hover:-translate-y-0.5 hover:from-[#16070b] hover:to-[#be123c] hover:shadow-[0_0_28px_rgba(190,18,60,0.58)]"
               >
                 Request Pro Lab Quote <ArrowRight size={17} />
               </a>
@@ -706,7 +706,7 @@ export default function HomePage() {
             href={whatsappLink("Hello, I would like to discuss DRN Digital Lab Software and arrange a product demonstration.")}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-cyan-200/50 bg-gradient-to-r from-[#087BFF] via-[#087BFF] to-[#08C7E8] px-6 py-3.5 text-sm font-extrabold text-white shadow-[0_8px_24px_rgba(0,145,255,0.28)] transition duration-300 hover:-translate-y-0.5 hover:shadow-[0_12px_32px_rgba(0,195,255,0.42)]"
+            className="inline-flex shrink-0 items-center gap-2 rounded-xl px-6 py-3.5 text-sm font-extrabold text-white transition duration-300 border border-emerald-300/60 bg-gradient-to-r from-[#052e16] via-[#047857] to-[#16a34a] shadow-[0_8px_24px_rgba(16,185,129,0.38)] hover:-translate-y-0.5 hover:from-[#064e3b] hover:to-[#22c55e] hover:shadow-[0_12px_32px_rgba(16,185,129,0.52)]"
           >
             <MessageCircle size={18} /> Contact on WhatsApp
           </a>

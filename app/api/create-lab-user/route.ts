@@ -1,9 +1,11 @@
+
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 
 export async function POST(req: Request) {
   try {
     const body = await req.json();
+
     const {
       id,
       email,
@@ -44,12 +46,21 @@ export async function POST(req: Request) {
       );
     }
 
-    const adminClient = createClient(supabaseUrl, serviceRoleKey || anonKey!, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
+    const adminClient = createClient(
+      supabaseUrl,
+      serviceRoleKey || anonKey!,
+      {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+        },
+      }
+    );
 
     let userId: string | null = null;
-    const cleanEmail = String(email || '').trim();
+
+    // NEW: Normalize client email consistently.
+    const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanPassword = String(password || '').trim();
 
     if (cleanEmail && cleanPassword) {
@@ -63,8 +74,15 @@ export async function POST(req: Request) {
 
         if (authError) {
           const msgLower = authError.message.toLowerCase();
-          if (!msgLower.includes('already') && !msgLower.includes('exists')) {
-            return NextResponse.json({ error: authError.message }, { status: 400 });
+
+          if (
+            !msgLower.includes('already') &&
+            !msgLower.includes('exists')
+          ) {
+            return NextResponse.json(
+              { error: authError.message },
+              { status: 400 }
+            );
           }
         } else {
           userId = authData.user?.id || null;
@@ -78,8 +96,15 @@ export async function POST(req: Request) {
 
         if (signUpError) {
           const msgLower = signUpError.message.toLowerCase();
-          if (!msgLower.includes('already') && !msgLower.includes('exists')) {
-            return NextResponse.json({ error: signUpError.message }, { status: 400 });
+
+          if (
+            !msgLower.includes('already') &&
+            !msgLower.includes('exists')
+          ) {
+            return NextResponse.json(
+              { error: signUpError.message },
+              { status: 400 }
+            );
           }
         } else {
           userId = signUpData.user?.id || null;
@@ -88,7 +113,9 @@ export async function POST(req: Request) {
     }
 
     const normalizedLabName = String(lab_name).trim().toUpperCase();
-    const normalizedUsername = String(username || cleanEmail || '').trim();
+    const normalizedUsername = String(
+      username || cleanEmail || ''
+    ).trim();
 
     const profilePayload: Record<string, any> = {
       ...(userId ? { id: userId, owner_id: userId } : {}),
@@ -120,6 +147,7 @@ export async function POST(req: Request) {
         })
         .select()
         .maybeSingle();
+
       labRow = fallbackResult.data;
       labError = fallbackResult.error;
     }
@@ -131,6 +159,10 @@ export async function POST(req: Request) {
       username: normalizedUsername,
       password: cleanPassword || undefined,
       phone: String(phone || '').trim(),
+
+      // NEW: Automatically save the client's Gmail in labs.
+      email: cleanEmail,
+
       plan: plan || 'simple',
       expiry_date: expiry_date || subscription_ends_at || null,
       monthly_limit: Number(monthly_limit ?? 500),
@@ -139,16 +171,20 @@ export async function POST(req: Request) {
     };
 
     Object.keys(labsRecord).forEach((k) => {
-      if (labsRecord[k] === undefined) delete labsRecord[k];
+      if (labsRecord[k] === undefined) {
+        delete labsRecord[k];
+      }
     });
 
     let syncedLabRow: any = null;
+
     if (labsRecord.id) {
-      const { data: upsertedById, error: upsertIdErr } = await adminClient
-        .from('labs')
-        .upsert(labsRecord, { onConflict: 'id' })
-        .select()
-        .maybeSingle();
+      const { data: upsertedById, error: upsertIdErr } =
+        await adminClient
+          .from('labs')
+          .upsert(labsRecord, { onConflict: 'id' })
+          .select()
+          .maybeSingle();
 
       if (!upsertIdErr && upsertedById) {
         syncedLabRow = upsertedById;
@@ -158,12 +194,17 @@ export async function POST(req: Request) {
           lab_name: normalizedLabName,
           owner_name: labsRecord.owner_name,
           phone: labsRecord.phone,
+
+          // NEW: Preserve client Gmail in fallback as well.
+          email: cleanEmail,
         };
+
         const { data: minRow } = await adminClient
           .from('labs')
           .upsert(minimalLab, { onConflict: 'id' })
           .select()
           .maybeSingle();
+
         syncedLabRow = minRow || labsRecord;
       }
     } else {
@@ -172,6 +213,7 @@ export async function POST(req: Request) {
         .insert(labsRecord)
         .select()
         .maybeSingle();
+
       syncedLabRow = insertedLab || labsRecord;
     }
 
@@ -183,7 +225,9 @@ export async function POST(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { error: err?.message || 'Server error creating client lab.' },
+      {
+        error: err?.message || 'Server error creating client lab.',
+      },
       { status: 500 }
     );
   }

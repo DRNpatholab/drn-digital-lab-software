@@ -86,7 +86,7 @@ const DEFAULT_CONFIG: MasterConfig = {
   pro_yearly_price: 7499,
   credits_pack_size: 100,
   credits_pack_price: 299,
-  machine_yearly_price: 2499,
+  machine_yearly_price: 1999,
   simple_free_billing_limit: 500,
 };
 
@@ -199,7 +199,7 @@ function syncActiveLabBrowserState(
     }
 
     const machineUnlocked =
-      Boolean(changedLab.machine_interface_active) || changedLab.plan === "pro";
+      Boolean(changedLab.machine_interface_active);
 
     if (!activeObj || isSameLab) {
       const merged = {
@@ -269,11 +269,13 @@ function buildLabDbPayload(lab: LabClient): Record<string, any> {
     username: lab.username,
     password: lab.password,
     phone: lab.phone || "",
+    email: (lab.email || "").trim().toLowerCase(),
     plan: lab.plan,
     expiry_date: formatDateOnly(lab.expiry_date) || setDaysFromToday(7),
     monthly_limit: Number(lab.monthly_limit ?? 500),
     extra_credits: Number(lab.extra_credits ?? 0),
     machine_interface_active: Boolean(lab.machine_interface_active),
+    machine_interface_expiry: lab.machine_interface_expiry || null,
   };
 }
 
@@ -292,6 +294,7 @@ async function upsertLabsWithFallback(payloads: Record<string, any>[]) {
     lab_name: p.lab_name,
     owner_name: p.owner_name,
     phone: p.phone,
+    email: p.email || "",
   }));
 
   const secondTry = await supabase
@@ -530,6 +533,8 @@ export default function MasterAdminDashboard() {
           machine_interface_active:
             savedRows[0].machine_interface_active ??
             target.machine_interface_active,
+          machine_interface_expiry:
+            savedRows[0].machine_interface_expiry || target.machine_interface_expiry,
         };
         const finalList = normalizedList.map((l) =>
           l.id === target.id ? rowNorm : l
@@ -615,17 +620,31 @@ export default function MasterAdminDashboard() {
       ...config,
       simple_free_billing_limit: safeLimit,
     };
-    setConfig(nextConfig);
-    localStorage.setItem("drn_master_config", JSON.stringify(nextConfig));
-    localStorage.setItem("drn_simple_lab_billing_limit", String(safeLimit));
+
     try {
-      await supabase.from("master_settings").upsert({ id: 1, ...nextConfig });
-    } catch {
-      // Fallback to localStorage if column isn't added yet
+      const response = await fetch("/api/admin/save-platform-settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(nextConfig),
+      });
+
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result?.ok) {
+        flash(`Settings save failed: ${result?.error || `Server returned ${response.status}`}`);
+        return;
+      }
+
+      setConfig(nextConfig);
+      localStorage.setItem("drn_master_config", JSON.stringify(nextConfig));
+      localStorage.setItem("drn_simple_lab_billing_limit", String(safeLimit));
+      flash(
+        `Master settings saved and synced to all Trial/Simple labs. Global limit: ${safeLimit} billings.`
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown server error";
+      flash(`Settings save failed: ${message}`);
     }
-    flash(
-      `Master UPI ID, QR Code, Plan Pricing & Simple Lab Limit (${safeLimit} billings) saved!`
-    );
   };
 
   const handleQrUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -678,7 +697,7 @@ export default function MasterAdminDashboard() {
       monthly_limit: newLab.plan === "pro" ? 999999 : simpleLimit,
       used_entries: 0,
       extra_credits: 0,
-      machine_interface_active: newLab.plan === "pro",
+      machine_interface_active: false,
       created_at: new Date().toISOString(),
     };
 
@@ -845,7 +864,8 @@ export default function MasterAdminDashboard() {
               ? "quarterly"
               : "monthly",
           monthly_limit: 999999,
-          machine_interface_active: true,
+          machine_interface_active: Boolean(lab.machine_interface_active),
+    machine_interface_expiry: lab.machine_interface_expiry || undefined,
           expiry_date: setDaysFromToday(days),
         };
         await persistLabs(
@@ -854,7 +874,7 @@ export default function MasterAdminDashboard() {
         );
         logIncome(lab.lab_name, `Pro Plan (${days}d)`, price);
         flash(
-          `Pro Plan activated for ${lab.lab_name} (${days} days) — B2B & Machine Interfacing unlocked!`
+          `Pro Lab activated for ${lab.lab_name} (${days} days) — B2B unlocked. Machine Interface remains a separate add-on.`
         );
       }
     );
@@ -998,7 +1018,7 @@ export default function MasterAdminDashboard() {
           updated.plan = "pro";
           updated.billing_cycle = daysToGrant >= 300 ? "yearly" : "monthly";
           updated.monthly_limit = 999999;
-          updated.machine_interface_active = true;
+          updated.machine_interface_active = Boolean(targetLab.machine_interface_active);
           updated.expiry_date = setDaysFromToday(daysToGrant);
         } else if (req.category === "credits") {
           updated.extra_credits =
@@ -1007,7 +1027,7 @@ export default function MasterAdminDashboard() {
           updated.machine_interface_active = true;
           updated.machine_interface_expiry = addDays(
             targetLab.machine_interface_expiry,
-            365
+            daysToGrant
           );
         }
 
@@ -1151,9 +1171,14 @@ export default function MasterAdminDashboard() {
     (l) => l.plan === "simple" || l.plan === "trial"
   ).length;
   const proLabsCount = labs.filter((l) => l.plan === "pro").length;
-  const machineActiveCount = labs.filter(
-    (l) => l.machine_interface_active
-  ).length;
+  const machineActiveCount = labs.filter((l) => {
+    if (!l.machine_interface_active) return false;
+    if (!l.machine_interface_expiry) return true;
+    const machineExpiry = new Date(
+      `${formatDateOnly(l.machine_interface_expiry)}T23:59:59`
+    ).getTime();
+    return Number.isFinite(machineExpiry) && machineExpiry >= nowMs;
+  }).length;
   const extraCreditActiveCount = labs.filter(
     (l) => (Number(l.extra_credits) || 0) > 0
   ).length;
@@ -1775,12 +1800,16 @@ export default function MasterAdminDashboard() {
                               </span>
                               <span
                                 className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                                  lab.machine_interface_active
+                                  lab.machine_interface_active &&
+                                  (!lab.machine_interface_expiry ||
+                                    new Date(`${formatDateOnly(lab.machine_interface_expiry)}T23:59:59`).getTime() >= nowMs)
                                     ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
                                     : "bg-slate-800 text-slate-400"
                                 }`}
                               >
-                                {lab.machine_interface_active
+                                {lab.machine_interface_active &&
+                                (!lab.machine_interface_expiry ||
+                                  new Date(`${formatDateOnly(lab.machine_interface_expiry)}T23:59:59`).getTime() >= nowMs)
                                   ? "MACHINE INTERFACE: ACTIVE"
                                   : "MACHINE INTERFACE: LOCKED"}
                               </span>

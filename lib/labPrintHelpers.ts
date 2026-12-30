@@ -1,4 +1,5 @@
 import { evaluateParameterFlag, TestParameter } from './testCatalog';
+import QRCode from 'qrcode';
 
 export interface LabBrandingConfig {
   lab_name: string;
@@ -64,6 +65,8 @@ export interface PatientLabRecord {
   is_cancelled?: boolean;
   cancel_reason?: string;
   created_at: string;
+  /** Public online report URL, populated by the report-sharing workflow. */
+  report_url?: string;
 }
 
 export interface ActiveSignatory {
@@ -283,63 +286,54 @@ function buildInlineBarcodeHtml(textValue: string): string {
 }
 
 function buildQrDataUrl(payload: string, size = 148): string {
-  if (typeof window === 'undefined') return '';
-  const cells = 21;
-  const cellSize = Math.max(4, Math.floor(size / cells));
-  const pad = cellSize * 2;
-  const totalPx = cells * cellSize + pad * 2;
+  if (typeof window === 'undefined' || !payload.trim()) return '';
 
-  const canvas = document.createElement('canvas');
-  canvas.width = totalPx;
-  canvas.height = totalPx;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
+  try {
+    // QRCode.create is synchronous, so existing report/PDF builders remain synchronous.
+    const qr = QRCode.create(payload, {
+      errorCorrectionLevel: 'H',
+    });
+    const moduleCount = qr.modules.size;
+    const quietZone = 4;
+    const totalModules = moduleCount + quietZone * 2;
+    const scale = Math.max(1, Math.floor(size / totalModules));
+    const canvasSize = totalModules * scale;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvasSize;
+    canvas.height = canvasSize;
 
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, totalPx, totalPx);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
 
-  let hash = 2166136261;
-  for (let i = 0; i < payload.length; i++) {
-    hash ^= payload.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvasSize, canvasSize);
+    ctx.fillStyle = '#000000';
 
-  const isFinderCell = (r: number, c: number) => {
-    const inTopLeft = r < 7 && c < 7;
-    const inTopRight = r < 7 && c >= cells - 7;
-    const inBottomLeft = r >= cells - 7 && c < 7;
-    if (!inTopLeft && !inTopRight && !inBottomLeft) return false;
-    const lr = inTopLeft ? r : inTopRight ? r : r - (cells - 7);
-    const lc = inTopLeft ? c : inTopRight ? c - (cells - 7) : c;
-    if (lr === 0 || lr === 6 || lc === 0 || lc === 6) return true;
-    if (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4) return true;
-    return false;
-  };
-
-  ctx.fillStyle = '#000000';
-  for (let r = 0; r < cells; r++) {
-    for (let c = 0; c < cells; c++) {
-      let dark = false;
-      if (isFinderCell(r, c)) {
-        dark = true;
-      } else {
-        const mix = (hash ^ Math.imul(r * 31 + c * 17, 2654435761)) >>> 0;
-        dark = mix % 3 === 0;
-      }
-      if (dark) {
-        ctx.fillRect(pad + c * cellSize, pad + r * cellSize, cellSize, cellSize);
+    for (let row = 0; row < moduleCount; row++) {
+      for (let col = 0; col < moduleCount; col++) {
+        if (qr.modules.get(row, col)) {
+          ctx.fillRect(
+            (col + quietZone) * scale,
+            (row + quietZone) * scale,
+            scale,
+            scale
+          );
+        }
       }
     }
-  }
 
-  return canvas.toDataURL('image/png');
+    return canvas.toDataURL('image/png');
+  } catch (error) {
+    console.error('DRN report QR generation failed:', error);
+    return '';
+  }
 }
 
 function buildInlineQrHtml(payload: string, size = 48): string {
   const dataUrl = buildQrDataUrl(payload, 148);
   if (dataUrl) {
     return `
-      <img src="${dataUrl}" alt="Verification QR" style="display:block;margin:0 auto;width:${size}px;height:${size}px;border:1.5px solid #000000;background:#ffffff;object-fit:contain;" />
+      <img src="${dataUrl}" alt="Patient report QR code" style="display:block;margin:0 auto;width:${size}px;height:${size}px;border:1.5px solid #000000;background:#ffffff;object-fit:contain;image-rendering:pixelated;" />
     `;
   }
   return `<div style="width:${size}px;height:${size}px;border:1.5px solid #000000;margin:0 auto;background:#ffffff;"></div>`;
@@ -503,10 +497,9 @@ async function buildDirectPdfBlob(
       patient.visit_date
     );
 
-    const qrDataUrl = buildQrDataUrl(
-      `REG:${patient.reg_no}|NAME:${patient.title} ${patient.patient_name}|DATE:${patient.visit_date}`,
-      120
-    );
+    const qrPayload = patient.report_url ||
+      `REG:${patient.reg_no}|NAME:${patient.title} ${patient.patient_name}|DATE:${patient.visit_date}`;
+    const qrDataUrl = buildQrDataUrl(qrPayload, 120);
     const barcodeDataUrl = buildBarcodeDataUrl(patient.reg_no);
 
     type PdfItem =
@@ -993,7 +986,8 @@ export function buildA4ReportHtml(
     )
   );
 
-  const qrPayload = `REG:${patient.reg_no}|NAME:${patient.title} ${patient.patient_name}|DATE:${patient.visit_date}|LAB:${lab.print_lab_name || lab.lab_name}`;
+  const qrPayload = patient.report_url ||
+    `REG:${patient.reg_no}|NAME:${patient.title} ${patient.patient_name}|DATE:${patient.visit_date}|LAB:${lab.print_lab_name || lab.lab_name}`;
   const qrHtml = buildInlineQrHtml(qrPayload, 48);
   const barcodeHtml = buildInlineBarcodeHtml(patient.reg_no);
 

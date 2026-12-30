@@ -172,6 +172,7 @@ interface PlatformConfig {
   pro_quarterly_price: number;
   pro_halfyearly_price: number;
   pro_yearly_price: number;
+  machine_yearly_price: number;
 }
 
 const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
@@ -189,6 +190,7 @@ const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
   pro_quarterly_price: 2199,
   pro_halfyearly_price: 4199,
   pro_yearly_price: 7499,
+  machine_yearly_price: 1999,
 };
 
 const LAB_NAME_FONT_OPTIONS: Array<{ label: string; value: string }> = [
@@ -363,8 +365,7 @@ function resolveLabPlanAndInterfacing(rawObj: any): {
   const machineInterfacingEnabled =
     rawObj.machine_interface_active === true ||
     rawObj.machine_interfacing === true ||
-    rawObj.machine_interfacing_enabled === true ||
-    (isActivated && isPro);
+    rawObj.machine_interfacing_enabled === true;
 
   return {
     resolvedTier,
@@ -613,6 +614,7 @@ export default function ClientLabPortal() {
   const [planTier, setPlanTier] = useState<'starter' | 'pro'>('starter');
   const [isPlanDeactivated, setIsPlanDeactivated] = useState<boolean>(false);
   const [machineInterfacingUnlocked, setMachineInterfacingUnlocked] = useState<boolean>(false);
+  const [machineInterfaceEndsAt, setMachineInterfaceEndsAt] = useState<string | null>(null);
   const [labMonthlyLimit, setLabMonthlyLimit] = useState<number>(500);
   const [extraPatientCredits, setExtraPatientCredits] = useState<number>(0);
 
@@ -625,7 +627,7 @@ export default function ClientLabPortal() {
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
 
   const [showRechargeModal, setShowRechargeModal] = useState(false);
-  const [rechargeTier, setRechargeTier] = useState<'starter' | 'pro' | 'credits'>('starter');
+  const [rechargeTier, setRechargeTier] = useState<'starter' | 'pro' | 'credits' | 'machine_interface'>('starter');
   const [selectedPackDays, setSelectedPackDays] = useState<30 | 90 | 180 | 365>(30);
   const [utrInput, setUtrInput] = useState('');
   const [submittingUtr, setSubmittingUtr] = useState(false);
@@ -731,46 +733,73 @@ export default function ClientLabPortal() {
 
   useEffect(() => {
     if (typeof window === 'undefined' || authChecking) return;
+
+    // Localhost has a different browser origin and therefore a different
+    // localStorage device ID. Do not register development sessions in the
+    // production lab_sessions table or show localhost as another real device.
+    const hostname = window.location.hostname.toLowerCase();
+    const isLocalDevelopment =
+      hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+
+    if (isLocalDevelopment) {
+      setDeviceId('');
+      setConnectedDevices([]);
+      return;
+    }
+
     const myDevId = getOrCreateDeviceId();
     setDeviceId(myDevId);
     const info = detectDeviceLabel();
     const sessKey = tenantKey('drn_connected_devices_v1', storageScopeId);
+    let stopped = false;
+    let syncing = false;
 
     const syncDevices = async () => {
+      if (stopped || syncing) return;
+      syncing = true;
       const nowIso = new Date().toISOString();
-      let list: ConnectedDeviceSession[] = [];
-      try {
-        list = JSON.parse(localStorage.getItem(sessKey) || '[]');
-      } catch {
-        list = [];
-      }
-
-      const existingIdx = list.findIndex((d) => d.device_id === myDevId);
-      if (existingIdx >= 0 && list[existingIdx].is_revoked) {
-        await handleLogout();
-        return;
-      }
-
-      const me: ConnectedDeviceSession = {
-        device_id: myDevId,
-        device_label: info.label,
-        device_type: info.type,
-        last_seen_at: nowIso,
-        is_revoked: false,
-      };
-      if (existingIdx >= 0) {
-        list[existingIdx] = me;
-      } else {
-        list = [me, ...list];
-      }
-
-      const activeList = list.filter((d) => !d.is_revoked);
-      setConnectedDevices(activeList);
-      safeSetLocalStorage(sessKey, JSON.stringify(list));
 
       try {
+        let list: ConnectedDeviceSession[] = [];
+        try {
+          const parsed = JSON.parse(localStorage.getItem(sessKey) || '[]');
+          list = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          list = [];
+        }
+
+        // Remove duplicate local entries for the same device ID.
+        const uniqueById = new Map<string, ConnectedDeviceSession>();
+        for (const item of list) {
+          if (item && typeof item.device_id === 'string' && item.device_id) {
+            const previous = uniqueById.get(item.device_id);
+            if (!previous || String(item.last_seen_at || '') > String(previous.last_seen_at || '')) {
+              uniqueById.set(item.device_id, item);
+            } else if (!uniqueById.has(item.device_id)) {
+              uniqueById.set(item.device_id, item);
+            }
+          }
+        }
+        list = Array.from(uniqueById.values());
+
+        const existing = list.find((d) => d.device_id === myDevId);
+        if (existing?.is_revoked) {
+          await handleLogout();
+          return;
+        }
+
+        const me: ConnectedDeviceSession = {
+          device_id: myDevId,
+          device_label: info.label,
+          device_type: info.type,
+          last_seen_at: nowIso,
+          is_revoked: false,
+        };
+        const nextLocal = [me, ...list.filter((d) => d.device_id !== myDevId)];
+        safeSetLocalStorage(sessKey, JSON.stringify(nextLocal));
+
         const supabase = getSupabase();
-        await supabase.from('lab_sessions').upsert(
+        const { error: upsertError } = await supabase.from('lab_sessions').upsert(
           {
             lab_id: storageScopeId,
             device_id: myDevId,
@@ -781,60 +810,95 @@ export default function ClientLabPortal() {
           },
           { onConflict: 'lab_id,device_id' }
         );
+        if (upsertError) throw upsertError;
 
-        const { data: rows } = await supabase
+        const { data: rows, error: fetchError } = await supabase
           .from('lab_sessions')
           .select('*')
           .eq('lab_id', storageScopeId);
+        if (fetchError) throw fetchError;
+        if (stopped) return;
 
-        if (Array.isArray(rows) && rows.length > 0) {
+        if (Array.isArray(rows)) {
           const myRemote = rows.find((r: any) => r.device_id === myDevId);
           if (myRemote?.is_revoked) {
             await handleLogout();
             return;
           }
-          setConnectedDevices(rows.filter((r: any) => !r.is_revoked));
+          const activeRows = rows.filter((r: any) => !r.is_revoked);
+          const remoteUnique = new Map<string, any>();
+          for (const row of activeRows) {
+            if (row && typeof row.device_id === 'string' && row.device_id) {
+              const previous = remoteUnique.get(row.device_id);
+              if (!previous || String(row.last_seen_at || '') > String(previous.last_seen_at || '')) {
+                remoteUnique.set(row.device_id, row);
+              }
+            }
+          }
+          setConnectedDevices(Array.from(remoteUnique.values()));
         }
-      } catch {
-        // Local session fallback
+      } catch (error) {
+        console.error('Device sync failed:', error);
+        // Keep the existing local session fallback if Supabase is unavailable.
+        if (!stopped) {
+          try {
+            const parsed = JSON.parse(localStorage.getItem(sessKey) || '[]');
+            const fallback = Array.isArray(parsed)
+              ? parsed.filter((d: any) => d && !d.is_revoked)
+              : [];
+            setConnectedDevices(fallback);
+          } catch {
+            setConnectedDevices([]);
+          }
+        }
+      } finally {
+        syncing = false;
       }
     };
 
     void syncDevices();
-    const timer = setInterval(() => void syncDevices(), 20000);
-    return () => clearInterval(timer);
+    const timer = window.setInterval(() => void syncDevices(), 20000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
   }, [authChecking, storageScopeId]);
 
   async function handleRemoveDevice(targetDeviceId: string) {
     const sessKey = tenantKey('drn_connected_devices_v1', storageScopeId);
-    const next = connectedDevices.filter((d) => d.device_id !== targetDeviceId);
-    setConnectedDevices(next);
-
-    try {
-      const stored: ConnectedDeviceSession[] = JSON.parse(localStorage.getItem(sessKey) || '[]');
-      const updated = stored.map((d) =>
-        d.device_id === targetDeviceId ? { ...d, is_revoked: true } : d
-      );
-      safeSetLocalStorage(sessKey, JSON.stringify(updated));
-    } catch {
-      // Ignore
-    }
 
     try {
       const supabase = getSupabase();
-      await supabase
+      const { error } = await supabase
         .from('lab_sessions')
         .update({ is_revoked: true })
         .eq('lab_id', storageScopeId)
         .eq('device_id', targetDeviceId);
-    } catch {
-      // Ignore if table not created yet
-    }
 
-    setStatusBanner({
-      type: 'ok',
-      text: 'Device removed. That system/mobile will be automatically logged out.',
-    });
+      if (error) throw error;
+
+      try {
+        const stored: ConnectedDeviceSession[] = JSON.parse(localStorage.getItem(sessKey) || '[]');
+        const updated = stored.map((d) =>
+          d.device_id === targetDeviceId ? { ...d, is_revoked: true } : d
+        );
+        safeSetLocalStorage(sessKey, JSON.stringify(updated));
+      } catch {
+        // Remote revocation succeeded; local cache cleanup is best-effort.
+      }
+
+      setConnectedDevices((current) => current.filter((d) => d.device_id !== targetDeviceId));
+      setStatusBanner({
+        type: 'ok',
+        text: 'Device removed. That system/mobile will be automatically logged out.',
+      });
+    } catch (error) {
+      console.error('Device removal failed:', error);
+      setStatusBanner({
+        type: 'err',
+        text: 'Could not remove this device. Please try again.',
+      });
+    }
   }
 
   useEffect(() => {
@@ -954,11 +1018,24 @@ export default function ClientLabPortal() {
 
     setPlanTier(resolvedTier);
     setIsPlanDeactivated(isInactivePlan);
-    setMachineInterfacingUnlocked(machineInterfacingEnabled);
+    const machineExpiry =
+      normalized.machine_interface_expiry ||
+      normalized.machineInterfaceExpiry ||
+      null;
+    setMachineInterfaceEndsAt(machineExpiry ? String(machineExpiry) : null);
+    const machineExpiryDate = machineExpiry
+      ? new Date(`${String(machineExpiry).split('T')[0]}T00:00:00`)
+      : null;
+    const machineExpiryValid =
+      !machineExpiryDate ||
+      Number.isNaN(machineExpiryDate.getTime()) ||
+      machineExpiryDate.getTime() >= new Date(`${getTodayIso()}T00:00:00`).getTime();
+    const effectiveMachineAccess = machineInterfacingEnabled && machineExpiryValid;
+    setMachineInterfacingUnlocked(effectiveMachineAccess);
     safeSetLocalStorage('drn_lab_plan_tier', resolvedTier);
     safeSetLocalStorage(
       'drn_machine_interface_active',
-      machineInterfacingEnabled ? '1' : '0'
+      effectiveMachineAccess ? '1' : '0'
     );
 
     const mLim = Number(
@@ -1371,6 +1448,8 @@ export default function ClientLabPortal() {
               Number(parsed.pro_halfyearly_price) || DEFAULT_PLATFORM_CONFIG.pro_halfyearly_price,
             pro_yearly_price:
               Number(parsed.pro_yearly_price) || DEFAULT_PLATFORM_CONFIG.pro_yearly_price,
+            machine_yearly_price:
+              Number(parsed.machine_yearly_price) || DEFAULT_PLATFORM_CONFIG.machine_yearly_price,
           });
         }
 
@@ -1470,6 +1549,7 @@ export default function ClientLabPortal() {
           pro_quarterly_price: Number(platformRow.pro_quarterly_price) || 2199,
           pro_halfyearly_price: Number(platformRow.pro_halfyearly_price) || 4199,
           pro_yearly_price: Number(platformRow.pro_yearly_price) || 7499,
+          machine_yearly_price: Number(platformRow.machine_yearly_price) || DEFAULT_PLATFORM_CONFIG.machine_yearly_price,
         };
         setPlatformConfig(normalized);
         safeSetLocalStorage('drn_platform_settings_cache', JSON.stringify(normalized));
@@ -1626,17 +1706,42 @@ export default function ClientLabPortal() {
     if (!baseToday) return 0;
     const todayMidnight = new Date(`${baseToday}T00:00:00`).getTime();
     const expiryDateOnly = String(subscriptionEndsAt).split('T')[0];
-    const expiryMidnight = new Date(`${expiryDateOnly}T00:00:00`).getTime();
-    if (Number.isNaN(expiryMidnight)) return 0;
-    return Math.ceil((expiryMidnight - todayMidnight) / (1000 * 60 * 60 * 24));
+    const expiryEndOfDay = new Date(`${expiryDateOnly}T23:59:59.999`).getTime();
+    if (Number.isNaN(expiryEndOfDay)) return 0;
+    return Math.ceil((expiryEndOfDay - todayMidnight) / (1000 * 60 * 60 * 24));
   }, [subscriptionEndsAt, todayStr]);
+
+  const formattedSubscriptionEndDate = useMemo(() => {
+    if (!subscriptionEndsAt) return '—';
+    const dateOnly = String(subscriptionEndsAt).split('T')[0];
+    const parsed = new Date(`${dateOnly}T00:00:00`);
+    if (Number.isNaN(parsed.getTime())) return '—';
+    return parsed.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  }, [subscriptionEndsAt]);
 
   const isSubscriptionExpired = isPlanDeactivated || remainingDays <= 0;
   const showDismissibleExpiryReminder =
     !isSubscriptionExpired &&
     remainingDays >= 1 &&
-    remainingDays <= 7 &&
+    remainingDays <= 30 &&
     dismissedExpiryWarningForDate !== todayStr;
+  const isCriticalExpiryWarning = remainingDays <= 7;
+
+  const machineInterfaceRemainingDays = useMemo(() => {
+    if (!machineInterfaceEndsAt) return null;
+    const baseToday = todayStr || getTodayIso();
+    if (!baseToday) return null;
+    const expiryDateOnly = String(machineInterfaceEndsAt).split('T')[0];
+    const expiryEndOfDay = new Date(`${expiryDateOnly}T23:59:59.999`).getTime();
+    const todayMidnight = new Date(`${baseToday}T00:00:00`).getTime();
+    if (Number.isNaN(expiryEndOfDay)) return null;
+    return Math.ceil((expiryEndOfDay - todayMidnight) / (1000 * 60 * 60 * 24));
+  }, [machineInterfaceEndsAt, todayStr]);
+
+  const isMachineInterfaceExpired =
+    machineInterfaceRemainingDays !== null && machineInterfaceRemainingDays <= 0;
+  const isMachineInterfaceActive =
+    machineInterfacingUnlocked && !isMachineInterfaceExpired;
 
   const activeMonthKey = currentMonthKey || todayStr.slice(0, 7);
 
@@ -1959,7 +2064,7 @@ export default function ClientLabPortal() {
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [deletedPatientsAudit, ownerDetailGranularity, todayStr]);
 
-  function openUpgradeModal(targetTier: 'starter' | 'pro' | 'credits' = 'credits') {
+  function openUpgradeModal(targetTier: 'starter' | 'pro' | 'credits' | 'machine_interface' = 'credits') {
     setRechargeTier(targetTier);
     setShowRechargeModal(true);
   }
@@ -2904,10 +3009,11 @@ export default function ClientLabPortal() {
   }
 
   function getRechargePrice(
-    tier: 'starter' | 'pro' | 'credits',
+    tier: 'starter' | 'pro' | 'credits' | 'machine_interface',
     days: 30 | 90 | 180 | 365
   ): number {
     if (tier === 'credits') return platformConfig.credit_pack_price;
+    if (tier === 'machine_interface') return platformConfig.machine_yearly_price;
     if (tier === 'pro') {
       if (days === 30) return platformConfig.pro_monthly_price;
       if (days === 90) return platformConfig.pro_quarterly_price;
@@ -2924,9 +3030,11 @@ export default function ClientLabPortal() {
     e.preventDefault();
     if (!utrInput.trim()) return;
     setSubmittingUtr(true);
-    const amountVal = getRechargePrice(rechargeTier, selectedPackDays);
+    const amountVal = getRechargePrice(rechargeTier, rechargeTier === 'machine_interface' ? 365 : selectedPackDays);
     const planLabel =
-      rechargeTier === 'credits'
+      rechargeTier === 'machine_interface'
+        ? 'Machine Interface — 365 Days'
+        : rechargeTier === 'credits'
         ? `+${platformConfig.credit_pack_entries} Extra Credits Pack`
         : rechargeTier === 'pro'
         ? `Pro Lab — ${selectedPackDays} Days Pack`
@@ -2938,7 +3046,7 @@ export default function ClientLabPortal() {
       lab_name: labProfile.lab_name,
       category: rechargeTier === 'starter' ? 'simple' : rechargeTier,
       plan_label: planLabel,
-      duration_days: rechargeTier === 'credits' ? 0 : selectedPackDays,
+      duration_days: rechargeTier === 'credits' ? 0 : rechargeTier === 'machine_interface' ? 365 : selectedPackDays,
       amount: amountVal,
       utr_number: utrInput.trim(),
       status: 'pending',
@@ -2956,7 +3064,8 @@ export default function ClientLabPortal() {
       );
 
       const supabase = getSupabase();
-      await supabase.from('payment_requests').insert([adminUtrEntry]);
+      const { error } = await supabase.from('payment_requests').insert([adminUtrEntry]);
+      if (error) throw error;
       setUtrInput('');
       setShowRechargeModal(false);
       setStatusBanner({
@@ -3211,11 +3320,10 @@ export default function ClientLabPortal() {
     <div className="min-h-screen bg-slate-950 text-slate-100 p-3 md:p-5">
       <div className="max-w-7xl mx-auto space-y-4">
         {showDismissibleExpiryReminder && (
-          <div className="bg-amber-500 text-slate-950 rounded-2xl px-4 py-3 shadow-2xl border-2 border-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <div className={`${isCriticalExpiryWarning ? 'bg-orange-500 border-red-200' : 'bg-amber-400 border-amber-200'} text-slate-950 rounded-2xl px-4 py-3 shadow-2xl border-2 flex flex-wrap items-center justify-between gap-3`}>
             <div className="text-xs sm:text-sm font-black">
-              ⏰ Subscription Closing Soon: Only {remainingDays} day
-              {remainingDays === 1 ? '' : 's'} left to recharge (Valid till{' '}
-              {subscriptionEndsAt}). Recharge now to avoid service interruption!
+              {isCriticalExpiryWarning ? '🚨 URGENT: ' : '⏰ '}Subscription {isCriticalExpiryWarning ? 'expires soon' : 'expiry reminder'}: Only {remainingDays} day
+              {remainingDays === 1 ? '' : 's'} left (Valid till {formattedSubscriptionEndDate}). Recharge now to avoid service interruption!
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -3302,7 +3410,7 @@ export default function ClientLabPortal() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('subscription')}
+              onClick={() => { setDrawerOpen(false); setShowRechargeModal(false); }}
               style={BLUE_BLACK_RADIANT_STYLE}
               className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
             >
@@ -3313,7 +3421,7 @@ export default function ClientLabPortal() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('subscription')}
+              onClick={() => { setDrawerOpen(false); setShowRechargeModal(false); }}
               style={
                 isSubscriptionExpired
                   ? RED_BLACK_RADIANT_BTN_STYLE
@@ -3338,20 +3446,20 @@ export default function ClientLabPortal() {
             <button
               type="button"
               onClick={() => {
-                if (machineInterfacingUnlocked && !isSubscriptionExpired) {
+                if (isMachineInterfaceActive && !isSubscriptionExpired) {
                   setShowMachineModal(true);
                 } else {
-                  openUpgradeModal('pro');
+                  openUpgradeModal('machine_interface');
                 }
               }}
               style={
-                machineInterfacingUnlocked && !isSubscriptionExpired
+                isMachineInterfaceActive && !isSubscriptionExpired
                   ? BLUE_BLACK_RADIANT_ACTIVE_STYLE
                   : BLUE_BLACK_RADIANT_STYLE
               }
               className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold text-white whitespace-nowrap transition-transform hover:scale-[1.02]"
             >
-              {machineInterfacingUnlocked && !isSubscriptionExpired
+              {isMachineInterfaceActive && !isSubscriptionExpired
                 ? '⚙ Machine Interface'
                 : '🔒 Machine Interface'}
             </button>
@@ -3423,7 +3531,7 @@ export default function ClientLabPortal() {
               Subscribe to Simple Lab or Pro Lab to Continue
             </h2>
             <p className="text-sm text-slate-300 max-w-2xl mx-auto">
-              Your subscription period has ended{subscriptionEndsAt ? ` (${subscriptionEndsAt})` : ''}.
+              Your subscription period has ended{subscriptionEndsAt ? ` (${formattedSubscriptionEndDate})` : ''}.
               Patient enrollment is locked until you recharge a Simple or Pro Lab plan and enter your UTR number for Master Admin approval.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
@@ -3576,7 +3684,7 @@ export default function ClientLabPortal() {
                         <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-bold text-white">{planTier === 'pro' ? 'Pro Lab Status' : 'Simple Lab Quota'}</h3><span className={`text-[10px] font-bold px-2 py-1 rounded-full ${isSubscriptionExpired ? 'bg-red-950 text-red-300' : 'bg-emerald-950 text-emerald-300'}`}>{isSubscriptionExpired ? 'Inactive' : 'Active'}</span></div>
                         {planTier === 'pro' ? <div className="space-y-2 text-xs"><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Patient Entries</span><span className="font-bold text-emerald-300">Unlimited</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">B2B Partners</span><span className="font-bold text-white">{b2bPartners.length}</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Subscription Left</span><span className="font-bold text-cyan-300">{remainingDays} days</span></div></div> : <div className="space-y-2 text-xs"><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Monthly Used</span><span className="font-bold text-white">{monthlyPatientsCount} / {baseMonthlyAllowance}</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Extra Credits</span><span className="font-bold text-amber-300">{remainingExtraCredits}</span></div><div className="rounded-xl bg-slate-950 border border-slate-800 p-3 flex justify-between"><span className="text-slate-400">Subscription Left</span><span className="font-bold text-cyan-300">{remainingDays} days</span></div></div>}
                         <button type="button" onClick={() => setActiveTab('subscription')} style={BLUE_BLACK_RADIANT_STYLE} className="w-full py-2.5 rounded-xl text-xs font-bold text-white mt-auto">Manage Plan &amp; Credits</button>
-                        <div className="border-t border-slate-800 pt-4"><h3 className="text-sm font-bold text-white mb-3">Quick Actions</h3><div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => setActiveTab('enrollment')} style={GREEN_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">＋<span className="block mt-1">New Patient</span></button><button type="button" onClick={() => setActiveTab('today')} style={BLUE_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">▤<span className="block mt-1">Today Summary</span></button><button type="button" onClick={() => setShowBillCalcModal(true)} style={SKY_RED_GRADIENT_BTN_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">₹<span className="block mt-1">Bill Calculate</span></button><button type="button" onClick={() => { if (machineInterfacingUnlocked && !isSubscriptionExpired) setShowMachineModal(true); else openUpgradeModal('pro'); }} style={ORANGE_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">⚙<span className="block mt-1">Machine Interface</span></button></div></div>
+                        <div className="border-t border-slate-800 pt-4"><h3 className="text-sm font-bold text-white mb-3">Quick Actions</h3><div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => setActiveTab('enrollment')} style={GREEN_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">＋<span className="block mt-1">New Patient</span></button><button type="button" onClick={() => setActiveTab('today')} style={BLUE_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">▤<span className="block mt-1">Today Summary</span></button><button type="button" onClick={() => setShowBillCalcModal(true)} style={SKY_RED_GRADIENT_BTN_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">₹<span className="block mt-1">Bill Calculate</span></button><button type="button" onClick={() => { if (isMachineInterfaceActive && !isSubscriptionExpired) setShowMachineModal(true); else openUpgradeModal('machine_interface'); }} style={ORANGE_BLACK_RADIANT_STYLE} className="rounded-xl p-3 text-left text-[11px] font-bold text-white">⚙<span className="block mt-1">Machine Interface</span></button></div></div>
                         <div className="border-t border-slate-800 pt-3 flex items-center justify-between"><span className="text-[11px] text-slate-400">Connected Devices</span><button type="button" onClick={() => setShowDevicesModal(true)} className="text-[11px] font-bold text-cyan-300 hover:text-white">{connectedDevices.length} · Manage</button></div>
                       </div>
                     </div>
@@ -5799,7 +5907,7 @@ export default function ClientLabPortal() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                       <div className="rounded-2xl border border-emerald-700/60 bg-slate-950/90 p-5 space-y-4">
                         <div>
                           <h3 className="text-base font-extrabold text-emerald-300">
@@ -5853,10 +5961,10 @@ export default function ClientLabPortal() {
                       <div className="rounded-2xl border border-orange-500/70 bg-slate-950/90 p-5 space-y-4">
                         <div>
                           <h3 className="text-base font-extrabold text-orange-300">
-                            Pro Lab (Unlimited + B2B + Machine Interface)
+                            Pro Lab (Unlimited + B2B)
                           </h3>
                           <p className="text-xs text-slate-400">
-                            Unlimited patients, B2B partner portal &amp; analyzer integration.
+                            Unlimited patients and B2B partner portal. Machine Interface is a separate add-on.
                           </p>
                         </div>
                         <div className="space-y-2 text-xs text-slate-200">
@@ -5889,6 +5997,36 @@ export default function ClientLabPortal() {
                             Upgrade / Renew Pro Lab
                           </button>
                         </div>
+                      </div>
+
+                      <div className="rounded-2xl border border-cyan-500/70 bg-slate-950/90 p-5 space-y-4">
+                        <div>
+                          <h3 className="text-base font-extrabold text-cyan-300">Machine Interface</h3>
+                          <p className="text-xs text-slate-400">Separate analyzer integration add-on. Requires UTR payment and Master Admin approval.</p>
+                        </div>
+                        <div className="space-y-2 text-xs text-slate-200">
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Yearly (365 days)</span>
+                            <span className="font-bold text-white">₹{platformConfig.machine_yearly_price}</span>
+                          </div>
+                          <div className="flex justify-between py-1.5 border-b border-slate-800">
+                            <span>Status</span>
+                            <span className={`font-bold ${isMachineInterfaceActive ? 'text-emerald-300' : 'text-amber-300'}`}>
+                              {isMachineInterfaceActive ? 'Active' : isMachineInterfaceExpired ? 'Expired' : 'Not Active'}
+                            </span>
+                          </div>
+                          {machineInterfaceEndsAt && (
+                            <div className="flex justify-between py-1.5 border-b border-slate-800">
+                              <span>Valid Till</span>
+                              <span className="font-bold text-cyan-300">
+                                {new Date(`${String(machineInterfaceEndsAt).split('T')[0]}T00:00:00`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                        <button type="button" onClick={() => openUpgradeModal('machine_interface')} style={BLUE_BLACK_RADIANT_ACTIVE_STYLE} className="w-full py-2 rounded-xl text-xs font-extrabold text-white">
+                          {isMachineInterfaceActive ? 'Renew Machine Interface — ₹' : 'Buy Machine Interface — ₹'}{platformConfig.machine_yearly_price}/year
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -7549,7 +7687,7 @@ export default function ClientLabPortal() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => setRechargeTier('credits')}
@@ -7576,6 +7714,14 @@ export default function ClientLabPortal() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => { setRechargeTier('machine_interface'); setSelectedPackDays(365); }}
+                  style={rechargeTier === 'machine_interface' ? ORANGE_PACKAGE_PILL_STYLE : GREEN_BLACK_RADIANT_STYLE}
+                  className="p-2 rounded-xl text-xs font-extrabold text-white"
+                >
+                  Machine Interface (₹{platformConfig.machine_yearly_price}/year)
+                </button>
+                <button
+                  type="button"
                   onClick={() => setRechargeTier('pro')}
                   style={
                     rechargeTier === 'pro'
@@ -7588,7 +7734,7 @@ export default function ClientLabPortal() {
                 </button>
               </div>
 
-              {rechargeTier !== 'credits' && (
+              {rechargeTier !== 'credits' && rechargeTier !== 'machine_interface' && (
                 <div className="grid grid-cols-2 gap-2.5">
                   {(
                     [
@@ -7614,6 +7760,8 @@ export default function ClientLabPortal() {
                   ))}
                 </div>
               )}
+
+              {rechargeTier === 'machine_interface' && <p className="text-center text-xs font-bold text-orange-300">Separate add-on · 1 year (365 days) · up to 3 analyzers</p>}
 
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-col items-center text-center">
                 <div className="text-xs font-bold text-blue-300 mb-2">

@@ -31,8 +31,6 @@ interface PendingLoginContext {
   requiresDeviceRemoval: boolean;
 }
 
-const DEFAULT_MASTER_ADMIN_EMAIL = "rajendrad1896@gmail.com";
-const DEFAULT_MASTER_ADMIN_PASS = "Raj@1896";
 
 function formatOtpBanner(infoText: string): string {
   return infoText;
@@ -270,12 +268,24 @@ export default function HomeLoginPage() {
     }
   };
 
-  const activateMasterAdminSession = () => {
+  const activateMasterAdminSession = async (credentials: {
+    email?: string;
+    password?: string;
+    accessToken?: string;
+  }) => {
+    const response = await fetch("/api/auth/master-admin-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ ...credentials, keepSignedIn }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || "Unable to create Master Admin session.");
+    }
     if (typeof window !== "undefined") {
       sessionStorage.setItem("drn_master_admin_auth", "1");
       sessionStorage.setItem("drn_master_session_active", "1");
-      const maxAge = keepSignedIn ? 60 * 60 * 24 * 30 : 60 * 60 * 12;
-      document.cookie = `drn_role=super_admin; path=/; max-age=${maxAge}; SameSite=Lax`;
     }
     router.replace("/admin");
   };
@@ -627,28 +637,41 @@ export default function HomeLoginPage() {
       persistRememberedUser(cleanUser);
       const isOnline = typeof navigator === "undefined" || navigator.onLine;
 
-      // 1. Master Admin local/offline & env check
-      const allowedAdminEmail = (
-        process.env.NEXT_PUBLIC_MASTER_ADMIN_EMAIL || DEFAULT_MASTER_ADMIN_EMAIL
-      )
-        .trim()
-        .toLowerCase();
-      const customAdminPass =
-        typeof window !== "undefined"
-          ? localStorage.getItem("drn_master_custom_password")
-          : null;
-      const expectedAdminPass =
-        customAdminPass ||
-        process.env.NEXT_PUBLIC_MASTER_ADMIN_PASSWORD ||
-        DEFAULT_MASTER_ADMIN_PASS;
-      const isAdminId =
-        cleanLower === allowedAdminEmail ||
-        ["admin", "master", "drn_master"].includes(cleanLower);
+      // 1. Master Admin login is verified on the server.
+      // The password is never compared in the browser or stored in localStorage.
+      if (isOnline && cleanUser.includes("@")) {
+        const adminResponse = await fetch("/api/auth/master-admin-session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({
+            email: cleanUser,
+            password: cleanPass,
+            keepSignedIn,
+          }),
+        });
+        const adminData = await adminResponse.json().catch(() => ({}));
+        if (adminResponse.ok && adminData.success) {
+          persistRememberedUser(cleanUser, cleanUser);
+          if (typeof window !== "undefined") {
+            sessionStorage.setItem("drn_master_admin_auth", "1");
+            sessionStorage.setItem("drn_master_session_active", "1");
+          }
+          router.replace("/admin");
+          return;
+        }
 
-      if (isAdminId && cleanPass === expectedAdminPass) {
-        persistRememberedUser(cleanUser, allowedAdminEmail);
-        activateMasterAdminSession();
-        return;
+        // If this email is the configured Master Admin email but the password
+        // is wrong, show the actual Master Admin error instead of trying the
+        // Lab login API and displaying a misleading Lab login error.
+        if (adminData.code === "MASTER_ADMIN_INVALID") {
+          setErrorMsg(adminData.error || "Master Admin password is incorrect.");
+          return;
+        }
+        if (adminResponse.status >= 500) {
+          setErrorMsg(adminData.error || "Master Admin sign-in is temporarily unavailable.");
+          return;
+        }
       }
 
       // 2. B2B Partner auto-detection (cache + Supabase)
@@ -794,7 +817,13 @@ export default function HomeLoginPage() {
           persistRememberedUser(cleanUser, cleanUser);
 
           if (metaRole === "super_admin") {
-            activateMasterAdminSession();
+            const { data: sessionData } = await supabase.auth.getSession();
+            const accessToken = sessionData.session?.access_token;
+            if (!accessToken) {
+              setErrorMsg("Master Admin authentication token is missing. Please sign in again.");
+              return;
+            }
+            await activateMasterAdminSession({ accessToken });
             return;
           }
           if (metaRole === "b2b") {
