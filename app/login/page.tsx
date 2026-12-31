@@ -29,6 +29,8 @@ interface PendingLoginContext {
     device_label: string;
   };
   requiresDeviceRemoval: boolean;
+  revokedDeviceReauth?: boolean;
+  remoteLabId?: string;
 }
 
 
@@ -423,16 +425,9 @@ export default function HomeLoginPage() {
       localStorage.setItem("drn_active_lab", JSON.stringify(normalizedLab));
       sessionStorage.setItem("drn_lab_session_active", "1");
       document.cookie = `drn_role=lab; path=/; max-age=${maxAge}; SameSite=Lax`;
-      if (normalizedLab.id && !String(normalizedLab.id).startsWith("LAB-")) {
-        try {
-          await supabase
-            .from("labs")
-            .update({ active_devices: updatedDevices })
-            .eq("id", normalizedLab.id);
-        } catch {
-          // Ignore if column not yet created
-        }
-      }
+      // Device records are maintained in the existing browser storage and
+      // lab_sessions workflow. The labs table does not contain an
+      // active_devices column, so do not write this client-side cache there.
       router.replace("/lab");
     } else {
       const updatedB2B = {
@@ -467,6 +462,27 @@ export default function HomeLoginPage() {
 
     const combinedDevices = mergeDeviceLists(params.accountKey, recordDevices);
 
+    // The remote lab_sessions row is authoritative for revoked lab devices.
+    // Never allow local browser caches to bypass a remote revocation.
+    let remoteLabId = "";
+    let remoteDeviceRevoked = false;
+    if (params.role === "lab" && typeof navigator !== "undefined" && navigator.onLine) {
+      remoteLabId = String(params.record?.id || params.record?.username || "").trim();
+      if (remoteLabId) {
+        const { data: remoteDevice, error: remoteDeviceError } = await supabase
+          .from("lab_sessions")
+          .select("device_id, is_revoked")
+          .eq("lab_id", remoteLabId)
+          .eq("device_id", devInfo.device_id)
+          .maybeSingle();
+        if (remoteDeviceError) {
+          setErrorMsg("Unable to verify this device with the lab server. Please check your connection and try again.");
+          return;
+        }
+        remoteDeviceRevoked = remoteDevice?.is_revoked === true;
+      }
+    }
+
     const isKnownDevice = combinedDevices.some(
       (d) => d.device_id === devInfo.device_id
     );
@@ -482,7 +498,7 @@ export default function HomeLoginPage() {
       devInfo.device_type === "pc" ? limits.maxPc : limits.maxMobile;
     const limitExceeded = !isKnownDevice && sameTypeCount >= allowedForType;
 
-    if (isKnownDevice && !limitExceeded) {
+    if (isKnownDevice && !limitExceeded && !remoteDeviceRevoked) {
       await finalizeSessionAfterDeviceCheck(
         {
           ...params,
@@ -513,6 +529,8 @@ export default function HomeLoginPage() {
       currentDevices: combinedDevices,
       deviceInfo: devInfo,
       requiresDeviceRemoval: limitExceeded,
+      revokedDeviceReauth: remoteDeviceRevoked,
+      remoteLabId,
     };
 
     setPendingDeviceLogin(ctx);
@@ -534,7 +552,7 @@ export default function HomeLoginPage() {
           ? `Pro Lab allows max 3 computers and 2 mobiles. ${formatOtpBanner(
               message
             )} Verify Gmail OTP and remove a logged-in device below to continue.`
-          : `New device detected (${devInfo.device_label}). ${formatOtpBanner(
+          : `${remoteDeviceRevoked ? "This device was previously removed. " : `New device detected (${devInfo.device_label}). `}${formatOtpBanner(
               message
             )} Verify Gmail OTP to complete login.`
       );
@@ -543,7 +561,7 @@ export default function HomeLoginPage() {
       setInfoMsg(
         limitExceeded
           ? "Device limit reached. Enter a Gmail address below to send OTP and remove a logged-in device."
-          : `New device detected (${devInfo.device_label}). Enter a Gmail address below to send OTP.`
+          : `${remoteDeviceRevoked ? "This device was previously removed. " : `New device detected (${devInfo.device_label}). `}Enter a Gmail address below to send OTP.`
       );
     }
   };
@@ -590,6 +608,28 @@ export default function HomeLoginPage() {
       setErrorMsg(error?.message || "Invalid or expired OTP. Please check and try again.");
       return;
     }
+    // A revoked lab device is reactivated only after the server confirms OTP.
+    if (pendingDeviceLogin.revokedDeviceReauth && pendingDeviceLogin.remoteLabId) {
+      const nowIso = new Date().toISOString();
+      const { data: reactivatedRows, error: reactivateError } = await supabase
+        .from("lab_sessions")
+        .update({
+          is_revoked: false,
+          device_label: pendingDeviceLogin.deviceInfo.device_label,
+          device_type: pendingDeviceLogin.deviceInfo.device_type,
+          last_seen_at: nowIso,
+        })
+        .eq("lab_id", pendingDeviceLogin.remoteLabId)
+        .eq("device_id", pendingDeviceLogin.deviceInfo.device_id)
+        .eq("is_revoked", true)
+        .select("device_id");
+      if (reactivateError || !reactivatedRows || reactivatedRows.length === 0) {
+        setDeviceOtpVerified(false);
+        setErrorMsg("OTP was verified, but the removed device could not be reactivated. Please contact support or try again.");
+        return;
+      }
+    }
+
     setErrorMsg("");
     setDeviceOtpVerified(true);
 

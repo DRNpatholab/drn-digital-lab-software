@@ -246,14 +246,18 @@ export function getCurrentDeviceInfo(): {
 
   let deviceId = "";
   try {
-    deviceId = localStorage.getItem("drn_device_fingerprint_id") || "";
+    // Keep the same browser identity used by the Lab dashboard.
+    // Migrate the older login key without generating a second device ID.
+    const dashboardId = localStorage.getItem("drn_device_id") || "";
+    const loginId = localStorage.getItem("drn_device_fingerprint_id") || "";
+    deviceId = dashboardId || loginId;
+    if (!deviceId) {
+      deviceId = `DEV-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    }
+    localStorage.setItem("drn_device_id", deviceId);
+    localStorage.setItem("drn_device_fingerprint_id", deviceId);
   } catch {
-    deviceId = "";
-  }
-
-  if (!deviceId) {
     deviceId = `DEV-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-    safeWriteLocalStorage("drn_device_fingerprint_id", deviceId);
   }
 
   const ua = navigator.userAgent || "";
