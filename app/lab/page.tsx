@@ -756,10 +756,31 @@ export default function ClientLabPortal() {
 
     const syncDevices = async () => {
       if (stopped || syncing) return;
+
       syncing = true;
       const nowIso = new Date().toISOString();
 
       try {
+        const supabase = getSupabase();
+
+        // Read the remote record BEFORE updating the heartbeat.
+        const { data: remoteDevice, error: remoteError } = await supabase
+          .from('lab_sessions')
+          .select('device_id, is_revoked')
+          .eq('lab_id', storageScopeId)
+          .eq('device_id', myDevId)
+          .maybeSingle();
+
+        if (remoteError) throw remoteError;
+        if (stopped) return;
+
+        // A revoked remote record is authoritative. Never clear its flag here.
+        if (remoteDevice?.is_revoked === true) {
+          await handleLogout();
+          return;
+        }
+
+        // Only now may local storage be read and the active device refreshed.
         let list: ConnectedDeviceSession[] = [];
         try {
           const parsed = JSON.parse(localStorage.getItem(sessKey) || '[]');
@@ -768,24 +789,17 @@ export default function ClientLabPortal() {
           list = [];
         }
 
-        // Remove duplicate local entries for the same device ID.
         const uniqueById = new Map<string, ConnectedDeviceSession>();
         for (const item of list) {
           if (item && typeof item.device_id === 'string' && item.device_id) {
             const previous = uniqueById.get(item.device_id);
-            if (!previous || String(item.last_seen_at || '') > String(previous.last_seen_at || '')) {
-              uniqueById.set(item.device_id, item);
-            } else if (!uniqueById.has(item.device_id)) {
+            if (
+              !previous ||
+              String(item.last_seen_at || '') > String(previous.last_seen_at || '')
+            ) {
               uniqueById.set(item.device_id, item);
             }
           }
-        }
-        list = Array.from(uniqueById.values());
-
-        const existing = list.find((d) => d.device_id === myDevId);
-        if (existing?.is_revoked) {
-          await handleLogout();
-          return;
         }
 
         const me: ConnectedDeviceSession = {
@@ -795,42 +809,87 @@ export default function ClientLabPortal() {
           last_seen_at: nowIso,
           is_revoked: false,
         };
-        const nextLocal = [me, ...list.filter((d) => d.device_id !== myDevId)];
-        safeSetLocalStorage(sessKey, JSON.stringify(nextLocal));
 
-        const supabase = getSupabase();
-        const { error: upsertError } = await supabase.from('lab_sessions').upsert(
-          {
-            lab_id: storageScopeId,
-            device_id: myDevId,
-            device_label: info.label,
-            device_type: info.type,
-            last_seen_at: nowIso,
-            is_revoked: false,
-          },
-          { onConflict: 'lab_id,device_id' }
-        );
-        if (upsertError) throw upsertError;
+        if (remoteDevice) {
+          // Conditional update prevents a concurrent revocation from being reset.
+          const { data: updatedRows, error: updateError } = await supabase
+            .from('lab_sessions')
+            .update({
+              device_label: info.label,
+              device_type: info.type,
+              last_seen_at: nowIso,
+            })
+            .eq('lab_id', storageScopeId)
+            .eq('device_id', myDevId)
+            .eq('is_revoked', false)
+            .select('device_id');
+
+          if (updateError) throw updateError;
+
+          if (!updatedRows || updatedRows.length === 0) {
+            const { data: latestDevice, error: latestError } = await supabase
+              .from('lab_sessions')
+              .select('is_revoked')
+              .eq('lab_id', storageScopeId)
+              .eq('device_id', myDevId)
+              .maybeSingle();
+
+            if (latestError) throw latestError;
+            if (!latestDevice || latestDevice.is_revoked === true) {
+              await handleLogout();
+              return;
+            }
+            throw new Error('Device session could not be updated.');
+          }
+        } else {
+          // A new device has no prior remote record; create it once.
+          const { error: insertError } = await supabase
+            .from('lab_sessions')
+            .insert({
+              lab_id: storageScopeId,
+              device_id: myDevId,
+              device_label: info.label,
+              device_type: info.type,
+              last_seen_at: nowIso,
+              is_revoked: false,
+            });
+
+          if (insertError) throw insertError;
+        }
+
+        if (stopped) return;
+
+        const nextLocal = [
+          me,
+          ...Array.from(uniqueById.values()).filter(
+            (device) => device.device_id !== myDevId
+          ),
+        ];
+        safeSetLocalStorage(sessKey, JSON.stringify(nextLocal));
 
         const { data: rows, error: fetchError } = await supabase
           .from('lab_sessions')
           .select('*')
           .eq('lab_id', storageScopeId);
+
         if (fetchError) throw fetchError;
         if (stopped) return;
 
         if (Array.isArray(rows)) {
-          const myRemote = rows.find((r: any) => r.device_id === myDevId);
-          if (myRemote?.is_revoked) {
+          const myRemote = rows.find((row: any) => row.device_id === myDevId);
+          if (myRemote?.is_revoked === true) {
             await handleLogout();
             return;
           }
-          const activeRows = rows.filter((r: any) => !r.is_revoked);
+
           const remoteUnique = new Map<string, any>();
-          for (const row of activeRows) {
+          for (const row of rows.filter((item: any) => !item.is_revoked)) {
             if (row && typeof row.device_id === 'string' && row.device_id) {
               const previous = remoteUnique.get(row.device_id);
-              if (!previous || String(row.last_seen_at || '') > String(previous.last_seen_at || '')) {
+              if (
+                !previous ||
+                String(row.last_seen_at || '') > String(previous.last_seen_at || '')
+              ) {
                 remoteUnique.set(row.device_id, row);
               }
             }
@@ -839,17 +898,14 @@ export default function ClientLabPortal() {
         }
       } catch (error) {
         console.error('Device sync failed:', error);
-        // Keep the existing local session fallback if Supabase is unavailable.
+
+        // Fail closed: do not treat a local cache as proof that this device
+        // remains authorized when the remote session cannot be checked.
         if (!stopped) {
-          try {
-            const parsed = JSON.parse(localStorage.getItem(sessKey) || '[]');
-            const fallback = Array.isArray(parsed)
-              ? parsed.filter((d: any) => d && !d.is_revoked)
-              : [];
-            setConnectedDevices(fallback);
-          } catch {
-            setConnectedDevices([]);
-          }
+          setStatusBanner({
+            type: 'err',
+            text: 'Unable to verify this device. Please check your connection.',
+          });
         }
       } finally {
         syncing = false;
