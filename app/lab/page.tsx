@@ -1826,8 +1826,14 @@ export default function ClientLabPortal() {
     };
   }, [patients, dashRange, todayStr]);
 
+  // FIX #2: Owner Dashboard summary boxes show CURRENT MONTH income only (not cumulative)
   const ownerSummary = useMemo(() => {
-    const active = patients.filter((p) => !p.is_cancelled);
+    const active = patients.filter(
+      (p) =>
+        !p.is_cancelled &&
+        Boolean(activeMonthKey) &&
+        String(p.visit_date || '').slice(0, 7) === activeMonthKey
+    );
     let totalReferralAmount = 0;
     let totalSelfAmount = 0;
     let totalIncome = 0;
@@ -1862,7 +1868,7 @@ export default function ClientLabPortal() {
       finalTotalIncome,
       doctors: Object.values(docMap).sort((a, b) => b.billed - a.billed),
     };
-  }, [patients, doctorCommissions, otherExpenses]);
+  }, [patients, doctorCommissions, otherExpenses, activeMonthKey]);
 
   const ownerTimeSeries = useMemo(() => {
     const baseDateStr = todayStr || '1970-01-01';
@@ -2129,14 +2135,30 @@ export default function ClientLabPortal() {
     const activePatientType: 'Walk-In' | 'B2B' =
       patientType === 'B2B' && planTier === 'pro' ? 'B2B' : 'Walk-In';
 
+    // FIX #1: Yearly resetting registration number format: DRN-001/27
+    // Prefix = first 3 letters of lab name, count = resets to 001 every year, suffix = last 2 digits of year
+    const effectiveVisitDate = visitDate || getTodayIso();
     const prefix =
-      (labProfile.lab_name || 'LAB')
+      (labProfile.print_lab_name || labProfile.lab_name || 'LAB')
         .replace(/[^a-zA-Z]/g, '')
         .slice(0, 3)
         .toUpperCase() || 'LAB';
-    const regCode = `${prefix}-${String(patients.length + 1).padStart(4, '0')}-${Math.floor(
-      100 + Math.random() * 900
-    )}`;
+    const yearFull = effectiveVisitDate.slice(0, 4) || String(new Date().getFullYear());
+    const yearShort = yearFull.slice(-2);
+
+    const regPattern = new RegExp(`^${prefix}-(\\d+)\\/${yearShort}$`);
+    let maxSeqForYear = 0;
+    for (const p of patients) {
+      const m = String(p.reg_no || '').match(regPattern);
+      if (m) {
+        const seq = Number(m[1]);
+        if (!Number.isNaN(seq) && seq > maxSeqForYear) {
+          maxSeqForYear = seq;
+        }
+      }
+    }
+    const nextSeq = maxSeqForYear + 1;
+    const regCode = `${prefix}-${String(nextSeq).padStart(3, '0')}/${yearShort}`;
     const partnerObj = b2bPartners.find((b) => b.id === selectedB2BId);
     const docName = referringDoctor.trim() || 'Self';
     recordDoctorName(docName);
@@ -2145,7 +2167,7 @@ export default function ClientLabPortal() {
     const newRecord: PatientLabRecord = {
       id: `pat-${Date.now()}`,
       reg_no: regCode,
-      visit_date: visitDate || getTodayIso(),
+      visit_date: effectiveVisitDate,
       sample_collected_at: nowIso,
       title,
       patient_name: patientName.trim(),
@@ -3702,7 +3724,7 @@ export default function ClientLabPortal() {
                           Owner Dashboard (Executive Vault)
                         </h2>
                         <p className="text-xs text-slate-400">
-                          Private financial overview, graphs, referral commissions &amp; deleted patient audit.
+                          Private financial overview ({activeMonthKey}), graphs, referral commissions &amp; deleted patient audit.
                         </p>
                       </div>
                       <button
@@ -3748,25 +3770,25 @@ export default function ClientLabPortal() {
                       <div className="space-y-4">
                         <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
                           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-                            <p className="text-[11px] text-slate-400 uppercase">Total Referral</p>
+                            <p className="text-[11px] text-slate-400 uppercase">Total Referral ({activeMonthKey})</p>
                             <p className="text-xl font-black text-sky-300 mt-1">
                               ₹{ownerSummary.totalReferralAmount.toLocaleString('en-IN')}
                             </p>
                           </div>
                           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-                            <p className="text-[11px] text-slate-400 uppercase">Self</p>
+                            <p className="text-[11px] text-slate-400 uppercase">Self ({activeMonthKey})</p>
                             <p className="text-xl font-black text-indigo-300 mt-1">
                               ₹{ownerSummary.totalSelfAmount.toLocaleString('en-IN')}
                             </p>
                           </div>
                           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-                            <p className="text-[11px] text-slate-400 uppercase">Total Income</p>
+                            <p className="text-[11px] text-slate-400 uppercase">Total Income ({activeMonthKey})</p>
                             <p className="text-xl font-black text-white mt-1">
                               ₹{ownerSummary.totalIncome.toLocaleString('en-IN')}
                             </p>
                           </div>
                           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
-                            <p className="text-[11px] text-slate-400 uppercase">Commission</p>
+                            <p className="text-[11px] text-slate-400 uppercase">Commission ({activeMonthKey})</p>
                             <p className="text-xl font-black text-amber-300 mt-1">
                               ₹{Math.round(ownerSummary.totalCommission).toLocaleString('en-IN')}
                             </p>
@@ -3790,7 +3812,7 @@ export default function ClientLabPortal() {
                           </div>
                           <div className="rounded-2xl border border-emerald-500/60 bg-emerald-950/30 p-4">
                             <p className="text-[11px] text-emerald-300 uppercase font-bold">
-                              Final Total Income
+                              Final Total Income ({activeMonthKey})
                             </p>
                             <p className="text-xl font-black text-emerald-300 mt-1">
                               ₹{Math.round(ownerSummary.finalTotalIncome).toLocaleString('en-IN')}
